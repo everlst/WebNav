@@ -2,10 +2,10 @@
 
 <div align="center">
 
-**可以部署在nas上的自定义导航页**
+**可自部署的自定义导航页 · 支持 Docker / NAS**
 
 [![License](https://img.shields.io/badge/license-AGPL--3.0-blue.svg)](LICENSE)
-[![Chrome Extension Manifest](https://img.shields.io/badge/manifest-v3-brightgreen.svg)](manifest.json)
+[![Docker](https://img.shields.io/badge/docker-evlst%2Fwebnav-blue?logo=docker)](https://hub.docker.com/r/evlst/webnav)
 
 [English](#english) | [简体中文](#简体中文)
 
@@ -13,11 +13,12 @@
 
 ## 📦 更新日志
 
-| 版本 |  日期  | 更新内容                                               |
-| :--: | :----: | :----------------------------------------------------- |
-| v1.2| 2026-2| 显示bug修复|
-| v1.1 | 2026-2 | 功能修复                                               |
-|  v1  | 2026-2 | 继承于拓展插件，将数据存储于本地数据库中，去除云端模式 |
+| 版本 |  日期  | 更新内容                                                                 |
+| :--: | :----: | :----------------------------------------------------------------------- |
+| v2.0 | 2026-3 | 多用户系统、管理面板、登录认证、用户资料管理、审计日志、ZIP 导入导出     |
+| v1.2 | 2026-2 | 显示 bug 修复                                                           |
+| v1.1 | 2026-2 | 功能修复                                                                 |
+|  v1  | 2026-2 | 继承于浏览器扩展版本，将数据存储于本地 SQLite 数据库中，去除云端同步模式 |
 
 ---
 
@@ -25,15 +26,13 @@
 
 ### 免责声明
 
-本项目代码 100%由 ai 编写，感谢 Claude Sonnet 4.5，Claude Opus 4.5，Gemini3 Pro，gpt-5.1-Codex-Max 的大力支持
+本项目代码 100% 由 AI 编写，感谢 Claude Sonnet 4.5，Claude Opus 4.5，Gemini3 Pro，gpt-5.1-Codex-Max 的大力支持
 
 ### 📋 目录
 
 - [功能特性](#-功能特性)
 - [快速开始](#-快速开始)
 - [详细功能说明](#-详细功能说明)
-- [关键常量配置](#-关键常量配置)
-- [数据同步](#-数据同步)
 - [开发指南](#-开发指南)
 - [常见问题](#-常见问题)
 - [许可证](#-许可证)
@@ -48,9 +47,8 @@
 - **📑 智能书签管理**
     - 支持书签和文件夹两种类型
     - 拖拽排序，长按即可拖动
-    - 支持文件夹嵌套，拖拽到文件夹即可收纳
-    - 书签卡片支持自定义图标（自动获取/自定义上传/纯色+文字）
-    - 多级图标降级策略，确保显示稳定
+    - 支持文件夹嵌套（最多 3 级），拖拽到文件夹即可收纳
+    - 书签卡片支持自定义图标（自动获取 Favicon / 自定义上传 / 纯色+文字）
 
 - **🗂️ 分类系统**
     - 无限分类，侧边栏管理
@@ -61,51 +59,62 @@
     - 支持 Google、Bing、百度、Yahoo
     - 快速切换搜索引擎
     - 搜索框集成在顶部
+    - 侧边栏书签搜索：实时过滤匹配的书签标题和网址
 
 - **🎨 自定义背景**
-    - **本地模式**：上传本地图片或使用图片链接
-    - **云端模式**：从 WebDAV/Gist 自动同步背景图
-    - 可调节透明度（0-100%）
+    - 上传本地图片或使用图片链接
+    - 可调节背景透明度（0-100%）
     - 支持多种图片格式（jpg/png/webp/avif/gif）
     - 实时预览效果
 
-#### 💾 数据存储与同步
+- **🎚️ 界面透明度**
+    - 可调节侧栏、卡片、模态窗等组件的透明度（40-100%）
 
-支持四种存储方式，满足不同使用场景：
+#### 👥 多用户系统
 
-1. **浏览器存储**（默认）
-    - 数据保存在扩展专属的 `storage.local`
-    - 仅绑定当前设备/浏览器配置文件
-    - 无容量限制，支持大量书签和大尺寸背景图
-    - 物理路径：Edge 用户数据目录下的 `Local Extension Settings/<扩展ID>`
+- **用户认证**
+    - 基于 Session Cookie 的登录认证
+    - 首次启动通过 Web 界面或环境变量创建管理员
+    - 登录速率限制（10 分钟内最多 10 次失败尝试）
 
-2. **账号同步**
-    - 通过浏览器账号的 `chrome.storage.sync` 自动同步
-    - 适合多设备共享
-    - 受浏览器同步配额限制（约 100KB）
+- **角色管理**
+    - 管理员（admin）：可访问管理面板，管理所有用户
+    - 普通用户（user）：独立的书签和设置空间
 
-3. **WebDAV 同步**
-    - 支持任何兼容 WebDAV 协议的服务（Nextcloud、坚果云等）
-    - 需要可外网访问的 WebDAV 端点
-    - 支持 HTTPS + 基础认证
-    - **背景图无大小限制**，支持二进制存储
-    - 配置示例：`https://dav.example.com/remote.php/dav/files/<user>/MyLocalNewTab-data.json`
+- **用户资料**
+    - 用户可自行修改用户名和密码
+    - 支持修改密码后使其他设备登录失效
 
-4. **GitHub Gist 同步**
-    - 确保可以使用 git 访问仓库以避免权限或网络问题
-    - 使用 GitHub Personal Access Token（需 `gist` 权限）
-    - 可指定现有 Gist ID，或留空自动创建私有 Gist
-    - 默认文件名 `MyLocalNewTab-data.json`，可自定义
-    - **背景图限制**：最大支持 50MB
-    - Token 和 Gist ID 仅保存在本地
+#### 🛡️ 管理面板
+
+- **用户管理**：创建/删除用户、修改角色、重置密码
+- **审计日志**：记录所有管理员操作，支持分页查看和定期清理
+- **安全设置**：管理员令牌重新生成
+- **访问方式**：通过 `/admin?token=<管理员令牌>` 访问
+
+#### 💾 数据存储
+
+- **SQLite 持久化**
+    - 书签数据与设置存储在 SQLite 数据库中
+    - 背景图存储为数据库 BLOB
+    - 图标缓存存储为数据库 BLOB，通过 `/assets/<id>.<ext>` 访问
+    - 每个用户的数据完全隔离
+
+- **自动资源清理**
+    - 启动时自动清理超过 30 天的未引用资源
+    - 支持手动触发资源清理
 
 #### 📤 数据导入导出
 
-- **导出**：JSON 格式，可用于备份或迁移
-- **导入**：支持两种模式
+- **导出**：ZIP 压缩包，包含 `data.json` 和所有引用的图标资源
+- **导入**：支持多种格式
+    - WebNav 导出的 ZIP 压缩包（含图标资源）
+    - WebNav 旧版导出的 JSON 格式
+    - WeTab 导出的 .data 格式
+    - Edge/Chrome/Safari 导出的书签 HTML 文件
+- **导入模式**：
     - **合并模式**：在现有数据基础上追加（不重复网址）
     - **覆盖模式**：完全替换当前数据
-- **兼容性**：支持本扩展导出的 JSON 格式、WeTab 导出的 .data 格式、以及浏览器导出的书签 HTML 文件
 
 #### 💻 用户体验
 
@@ -117,67 +126,86 @@
     - 支持跨文件夹拖动
     - 拖拽到文件夹卡片可自动收纳
     - 实时占位符提示
-- **图标缓存**：自动缓存网站图标，提升加载速度
-- **View Transitions API**：支持浏览器原生页面过渡动画
+- **图标缓存**：自动缓存网站图标到数据库，提升加载速度
+- **自定义域名**：支持配置自定义访问域名，适配反向代理场景
+- **响应式设计**：适配移动端和桌面端
 
 ---
 
 ### 🚀 快速开始
 
-#### 安装步骤
+#### Docker 部署（推荐）
 
-1. **下载项目**
+##### 使用 Docker Compose
 
-    ```bash
-    git clone https://github.com/everlst/MyLocalNewTab.git
-    cd MyLocalNewTab
+1. 创建 `docker-compose.yml`：
+
+    ```yaml
+    version: "3.8"
+
+    services:
+      webnav:
+        image: evlst/webnav:latest
+        container_name: webnav
+        ports:
+          - "19792:19792"
+        volumes:
+          - ./data:/data
+        environment:
+          - WEBNAV_ADMIN_USER=admin         # 可选：自动创建管理员
+          - WEBNAV_ADMIN_PASSWORD=admin123   # 可选：管理员密码
+        restart: always
     ```
 
-2. **加载扩展**
-    - 打开 Edge/Chrome 浏览器
-    - 访问 `edge://extensions/`（Edge）或 `chrome://extensions/`（Chrome）
-    - 开启"开发者模式"
-    - 点击"加载已解压的扩展程序"
-    - 选择项目文件夹 `MyLocalNewTab`
+2. 启动服务：
 
-3. **开始使用**
-    - 打开新标签页，扩展会自动生效
-    - 默认包含 Google、Bilibili、GitHub 三个示例书签
+    ```bash
+    docker compose up -d
+    ```
 
-#### Docker 部署（NAS / 本地模式网站）
+3. 访问 `http://<IP>:19792/`
 
-项目现在可直接作为网站运行，并使用 SQLite 持久化：
-
-- 书签数据与设置（替代 `chrome.storage`）
-- 背景图（数据库 BLOB）
-- 图标缓存（数据库 BLOB，访问路径如 `http://ip:19792/assets/<id>.<ext>`）
-
-构建并运行：
+##### 使用 Docker 命令
 
 ```bash
-docker build -t webnav:latest .
 docker run -d \
   --name webnav \
   -p 19792:19792 \
   -v /path/to/webnav-data:/data \
+  -e WEBNAV_ADMIN_USER=admin \
+  -e WEBNAV_ADMIN_PASSWORD=admin123 \
   --restart unless-stopped \
-  webnav:latest
+  evlst/webnav:latest
 ```
 
-或直接：
+#### 首次使用
 
-```bash
-docker compose up -d --build
-```
+启动后有两种方式创建管理员账户：
 
-启动后访问：
+1. **环境变量（推荐）**：通过 `WEBNAV_ADMIN_USER` 和 `WEBNAV_ADMIN_PASSWORD` 环境变量自动创建。管理员令牌会在容器日志中输出。
 
-- `http://<NAS-IP>:19792/`
+2. **Web 界面**：不设置环境变量时，首次访问页面会显示管理员账户创建向导。创建完成后会展示管理员令牌，**请务必保存**。
 
-数据文件位置：
+> ⚠️ **管理员令牌** 用于访问管理面板（`/admin?token=<令牌>`），关闭创建窗口后无法再次查看。可通过容器日志查看，或在管理面板中重新生成。
 
-- 容器内：`/data/webnav.db`
-- 宿主机：你挂载的 `-v /path/to/webnav-data:/data`
+#### 数据持久化
+
+| 项目     | 容器内路径            | 说明                         |
+| -------- | --------------------- | ---------------------------- |
+| 数据库   | `/data/webnav.db`     | SQLite 数据库，包含所有数据  |
+| 挂载点   | `/data`               | 需挂载到宿主机以持久化       |
+
+#### 浏览器扩展模式（可选）
+
+本项目同时支持作为 Chrome/Edge 浏览器扩展使用：
+
+1. 下载项目源码
+2. 打开 `edge://extensions/` 或 `chrome://extensions/`
+3. 开启"开发者模式"
+4. 点击"加载已解压的扩展程序"，选择项目文件夹
+5. 打开新标签页即可使用
+
+> 注意：浏览器扩展模式下，数据存储在浏览器 `storage.local` 中，功能为单用户离线模式，不含管理面板和多用户功能。
 
 ---
 
@@ -195,7 +223,7 @@ docker compose up -d --build
     - **网址**（仅网址类型）：网站的完整 URL
     - **标题**：显示名称
     - **图标**（仅网址类型）：
-        - 自动获取 Favicon：从多个图标源自动获取高清图标
+        - 自动获取 Favicon：从网站自动获取高清图标
         - 自定义图标：上传本地图片或使用纯色+文字
     - **分类**：选择所属分类
 
@@ -242,7 +270,7 @@ docker compose up -d --build
 
 ##### 分类排序
 
-- 长按分类名称 90ms 激活拖拽
+- 长按分类名称激活拖拽
 - 拖动到目标位置
 - 松开完成排序
 
@@ -268,31 +296,12 @@ docker compose up -d --build
 
 #### 背景设置
 
-##### 本地模式
-
-1. 打开设置 → 外观 → 背景设置
-2. 选择"本地"
-3. 选择上传方式：
-    - **本地上传**：选择图片文件
-    - **图片链接**：粘贴图片 URL（推荐 4K 用户使用图床，无大小限制）
-4. 调节透明度（0-100%）
-5. 实时预览效果
-
-> **⚠️ Gist 背景图性能提示**  
-> Gist 将图片存储为 Base64 文本格式，存在以下限制：
->
-> - Base64 编码会使体积增加约 33%
-> - 大图片会导致同步和加载速度明显变慢
-> - 硬限制：50MB（超过直接拒绝）
-> - **WebDAV 无大小限制**，支持二进制存储，性能更好，推荐大图片使用
-
-##### 云端模式
-
-1. 打开设置 → 外观 → 背景设置
-2. 选择"云端同步"
-3. 确保已配置 WebDAV 或 Gist 同步
-4. 点击"刷新云端"或"上传/修改"
-5. 扩展会自动在远程数据文件同目录查找 `background.(jpg|png|webp|avif|gif)` 文件
+1. 打开设置 → 外观 → 设置背景
+2. 选择上传方式：
+    - **本地上传**：选择图片文件，图片会上传到数据库持久化
+    - **图片链接**：粘贴图片 URL，会自动下载并保存到数据库
+3. 调节背景透明度（0-100%）
+4. 实时预览效果
 
 #### 设置页面
 
@@ -300,51 +309,30 @@ docker compose up -d --build
 
 ##### 外观设置
 
+- **界面透明度**：拖动滑块调节侧栏、卡片、模态窗等组件的透明度（40-100%）
 - **背景图**：详见"背景设置"部分
-- **透明度**：拖动滑块调节（0-100%）
-- **实时预览**：所见即所得
+- **背景透明度**：调节背景图的透明度
 
-##### 数据存储位置
+##### 服务器连接
 
-选择四种存储方式之一：
+- **自定义访问域名**：设置后所有 API 请求和资源加载将通过该域名访问。适用于通过反向代理访问的场景。留空则使用当前页面地址。
+- 格式示例：`https://nav.example.com` 或 `http://192.168.1.100:19792`
 
-1. **浏览器存储**
-    - 仅此设备
-    - 无容量限制
-    - 数据保存在扩展专属存储区域
+##### 图标缓存
 
-2. **账号同步**
-    - 跨设备同步
-    - 容量限制约 100KB
-    - 数据过大时请改用浏览器存储或远程同步
-
-3. **WebDAV 同步**
-    - 填写配置：
-        - **文件地址**：直接指向 JSON 文件的完整 URL
-        - **用户名**：WebDAV 账号
-        - **密码**：WebDAV 密码或应用专用密码
-    - 点击"应用配置"验证
-    - 验证成功后务必选择同步方向：
-        - **本地覆盖云端**：上传本地数据到远程
-        - **合并后上传并生效**：合并本地和远程数据
-        - **云端覆盖本地**：下载远程数据覆盖本地
-
-4. **GitHub Gist 同步** （推荐）
-    - 填写配置：
-        - **GitHub Token**：[创建 Token](https://github.com/settings/tokens)（仅需 `gist` 权限）
-        - **Gist ID**：留空则自动创建
-        - **文件名**：默认 `MyLocalNewTab-data.json`
-    - 点击"应用配置"验证
-    - 验证成功后务必选择同步方向
+- 检查所有书签的图标是否已缓存到本地数据库
+- 未缓存的图标依赖远程服务加载，可能在无代理时无法显示
+- 支持一键检查并重试未缓存图标
 
 ##### 数据转移
 
-- **导出数据**：点击"导出数据"按钮，下载 JSON 文件
+- **导出数据**：点击"导出数据"按钮，下载 ZIP 压缩包（包含配置文件和所有图标资源）
 - **导入数据**：
     1. 选择数据来源：
-        - 由当前扩展导出的 JSON 数据
+        - 由当前应用导出的数据（ZIP / JSON）
         - 由 WeTab 导出的数据（.data 格式）
-        - 由 Edge/Chrome/Safari 导出的书签 HTML 文件
+        - 由 Edge/Chrome 导出的书签 HTML 文件
+        - 由 Safari 导出的书签 HTML 文件
     2. 选择导入模式：
         - **合并**：在现有数据基础上追加（去重）
         - **覆盖**：替换当前所有数据
@@ -352,7 +340,7 @@ docker compose up -d --build
 
 ##### 导入浏览器书签
 
-本扩展支持导入 Edge/Chrome/Safari 等浏览器导出的标准书签 HTML 文件。
+本应用支持导入 Edge/Chrome/Safari 等浏览器导出的标准书签 HTML 文件。
 
 **如何导出浏览器书签：**
 
@@ -365,189 +353,134 @@ docker compose up -d --build
     - 文件 → 导出书签
     - 保存为 HTML 文件
 
-**导入步骤：**
+#### 管理面板
 
-1. 打开设置 → 数据转移 → 导入数据
-2. 选择数据来源：`由 Edge/Chrome/Safari 导出的书签`
-3. 选择导入模式（合并/覆盖）
-4. 选择 HTML 书签文件
+管理面板通过 `/admin?token=<管理员令牌>` 访问，仅管理员可用。
 
-**导入说明：**
+##### 用户管理
 
-- 支持文件夹结构（转换为本扩展的文件夹）
-- 自动提取网站图标（Favicon）
-- 文件夹会按浏览器中的层级关系导入
+- **创建用户**：指定用户名、密码和角色（普通用户/管理员）
+- **删除用户**：删除非管理员用户（同时清除其所有数据）
+- **角色切换**：在管理员和普通用户之间切换（至少保留一个管理员）
+- **密码重置**：重置用户密码
 
----
+##### 审计日志
 
-#### 关键常量配置
+- 记录所有管理操作（创建用户、删除用户、角色变更、密码重置等）
+- 支持分页查看
+- 支持按天数导出并清理旧日志
 
-**存储键**：
+##### 安全设置
 
-```javascript
-const STORAGE_KEYS = {
-	DATA: "MyLocalNewTabData",
-	SETTINGS: "MyLocalNewTabSettings",
-	BACKGROUND_IMAGE: "MyLocalNewTabBgImage",
-};
-```
-
-**同步配置**：
-
-```javascript
-const REMOTE_FETCH_TIMEOUT = 12000; // 12秒超时
-const DEFAULT_REMOTE_FILENAME = "MyLocalNewTab-data.json";
-const BACKGROUND_EXTENSIONS = ["jpg", "jpeg", "png", "webp", "avif", "gif"];
-```
-
-**缓存配置**：
-
-```javascript
-const MAX_CACHED_ICON_BYTES = 500 * 1024; // 单张图标最大 500KB
-```
-
-**拖拽配置**：
-
-```javascript
-const DRAG_LONG_PRESS_MS = 90; // 长按 90ms 激活拖拽
-```
-
-**Gist 背景图配置**：
-
-```javascript
-const GIST_IMAGE_MAX_BYTES = 10 * 1024 * 1024; // 10MB 压缩目标
-const GIST_HARD_LIMIT = 50 * 1024 * 1024; // 50MB 硬限制
-const GIST_COMPRESS_THRESHOLD = 10 * 1024 * 1024; // 超过 10MB 提示压缩
-const GIST_IMAGE_MAX_WIDTH = 3840; // 4K 分辨率上限
-const GIST_JPEG_INITIAL_QUALITY = 0.85; // JPEG 压缩初始质量
-```
+- 重新生成管理员令牌（旧令牌立即失效）
 
 ---
 
-### 🔄 数据同步
+### 🔧 环境变量
 
-#### WebDAV 同步详细配置
+| 变量名                   | 默认值  | 说明                             |
+| ------------------------ | ------- | -------------------------------- |
+| `WEBNAV_DATA_DIR`        | `/data` | 数据目录路径                     |
+| `WEBNAV_ADMIN_USER`      | （空）  | 自动创建管理员的用户名           |
+| `WEBNAV_ADMIN_PASSWORD`  | （空）  | 自动创建管理员的密码             |
 
-##### 服务商举例
+---
 
-- **Nextcloud**：开源私有云存储
-- **坚果云**：国内 WebDAV 服务
-- **群晖 NAS**：自建 WebDAV 服务器
-- **其他**：任何支持 WebDAV 协议的服务
+### 🌐 API 接口
 
-##### 配置步骤
-
-1. **准备 WebDAV 服务**
-    - 确保可外网访问（或在内网环境使用）
-    - 启用 WebDAV 协议
-    - 创建用户账号并赋予读写权限
-
-2. **获取配置信息**
-    - **文件地址**：完整的 JSON 文件 URL
-        - 示例（Nextcloud）：`https://cloud.example.com/remote.php/dav/files/username/MyLocalNewTab-data.json`
-        - 示例（坚果云）：`https://dav.jianguoyun.com/dav/MyLocalNewTab-data.json`
-    - **用户名**：WebDAV 账号
-    - **密码**：WebDAV 密码或应用专用密码（推荐）
-
-3. **在扩展中配置**
-    - 打开设置 → 数据存储位置 → 选择 WebDAV 同步
-    - 填写文件地址、用户名、密码
-    - 点击"应用配置"验证连接
-
-4. **选择同步方向**
-    - 验证成功后，选择一次性同步方式：
-        - **本地覆盖云端**：上传本地数据
-        - **合并后上传并生效**：合并本地和远程数据
-        - **云端覆盖本地**：下载远程数据
-
-5. **自动同步**
-    - 完成首次同步后，后续操作将自动使用该模式
-    - 每次保存时自动上传到 WebDAV
-
-##### 常见问题
-
-- **401 Unauthorized**：用户名或密码错误
-- **404 Not Found**：文件路径不存在（首次同步会自动创建）
-- **403 Forbidden**：账号权限不足
-- **超时**：网络不稳定或服务器响应慢
-
-#### GitHub Gist 同步详细配置
-
-##### 配置步骤
-
-1. **创建 Personal Access Token**
-    - 访问 [GitHub Token 设置](https://github.com/settings/tokens)
-    - 点击"Generate new token" → "Generate new token (classic)"
-    - 勾选 `gist` 权限（仅需此权限）
-    - 生成并复制 Token（格式：`ghp_xxx` 或 `github_pat_xxx`）
-
-2. **在扩展中配置**
-    - 打开设置 → 数据存储位置 → 选择 GitHub Gist 同步
-    - 填写 GitHub Token
-    - Gist ID：
-        - **留空**：首次保存时自动创建私有 Gist
-        - **填写**：使用现有 Gist（从 Gist URL 中获取）
-    - 文件名：默认 `MyLocalNewTab-data.json`，可自定义
-
-3. **验证和同步**
-    - 点击"应用配置"验证 Token
-    - 选择同步方向（同 WebDAV）
-
-##### 安全说明
-
-- Token 和 Gist ID 仅保存在浏览器本地
-- 建议使用 Fine-grained Token 并限制权限
-- 定期轮换 Token 以提高安全性
+| 方法   | 路径                          | 说明             | 认证     |
+| ------ | ----------------------------- | ---------------- | -------- |
+| GET    | `/api/health`                 | 健康检查         | 无       |
+| GET    | `/api/setup/status`           | 检查是否需要初始化 | 无       |
+| POST   | `/api/setup/init`             | 首次初始化管理员 | 无       |
+| POST   | `/api/auth/login`             | 用户登录         | 无       |
+| POST   | `/api/auth/logout`            | 用户登出         | Session  |
+| GET    | `/api/auth/me`                | 获取当前用户信息 | Session  |
+| POST   | `/api/auth/profile`           | 修改用户资料     | Session  |
+| POST   | `/api/storage/get`            | 读取存储数据     | Session  |
+| POST   | `/api/storage/set`            | 写入存储数据     | Session  |
+| POST   | `/api/storage/remove`         | 删除存储数据     | Session  |
+| POST   | `/api/assets`                 | 上传资源文件     | 无       |
+| POST   | `/api/assets/fetch`           | 远程拉取资源     | 无       |
+| POST   | `/api/assets/cleanup`         | 清理未使用资源   | Session  |
+| GET    | `/assets/<id>.<ext>`          | 获取资源文件     | 无       |
+| POST   | `/api/export`                 | 导出数据（ZIP）  | Session  |
+| POST   | `/api/import`                 | 导入数据         | Session  |
+| POST   | `/api/fetch/text`             | 远程拉取文本     | 无       |
+| GET    | `/api/admin/users`            | 用户列表         | 管理令牌 |
+| POST   | `/api/admin/users`            | 创建用户         | 管理令牌 |
+| PUT    | `/api/admin/users/<id>`       | 重置密码         | 管理令牌 |
+| PUT    | `/api/admin/users/<id>/role`  | 修改角色         | 管理令牌 |
+| DELETE | `/api/admin/users/<id>`       | 删除用户         | 管理令牌 |
+| GET    | `/api/admin/logs`             | 获取审计日志     | 管理令牌 |
+| POST   | `/api/admin/logs/cleanup`     | 清理旧日志       | 管理令牌 |
+| POST   | `/api/admin/token/regenerate` | 重新生成令牌     | 管理令牌 |
 
 ---
 
 ### 👨‍💻 开发指南
 
-#### 代码结构
+#### 项目结构
 
-**JavaScript 主要模块**：
+```
+WebNav/
+├── server.py           # Python 后端服务器（HTTP + SQLite）
+├── newtab.html         # 主页面
+├── admin.html          # 管理面板页面
+├── manifest.json       # Chrome 扩展配置（可选浏览器扩展模式）
+├── Dockerfile          # Docker 构建文件
+├── docker-compose.yml  # Docker Compose 配置
+├── css/
+│   └── style.css       # 样式表
+├── js/
+│   ├── script.js       # 前端主逻辑
+│   └── chrome-adapter.js  # 浏览器扩展适配层
+├── default_icons/      # 默认书签图标
+└── icons/              # 扩展图标
+```
 
-- **数据管理**：
-    - `loadData()` / `saveData()`：数据读写
-    - `normalizeDataStructure()`：数据格式校验
-- **书签操作**：
-    - `findBookmarkLocation()`：定位书签
-    - `moveBookmarkTo()`：移动书签
-    - `removeBookmarkById()`：删除书签
-- **拖拽系统**：
-    - `setupBookmarkCardDrag()`：初始化拖拽
-    - `dragState`：拖拽状态管理
-- **图标系统**：
-    - `generateHighResIconMeta()`：生成图标源列表
-    - `cacheIconIfNeeded()`：缓存图标
-    - `resolveBookmarkIconSource()`：解析图标源
-- **同步系统**：
-    - `loadDataFromWebDAV()` / `saveDataToWebDAV()`
-    - `loadDataFromGist()` / `saveDataToGist()`
-- **渲染系统**：
-    - `renderApp()`：渲染整个应用
-    - `renderCategories()`：渲染分类列表
-    - `renderBookmarks()`：渲染书签网格
+#### 技术栈
+
+- **后端**：Python 3.12 + `http.server` + SQLite（无第三方依赖）
+- **前端**：原生 HTML/CSS/JavaScript（无框架）
+- **部署**：Docker（`python:3.12-slim` 基础镜像）
 
 #### 本地开发
 
 1. 克隆项目
 
     ```bash
-    git clone https://github.com/everlst/MyLocalNewTab.git
-    cd MyLocalNewTab
+    git clone https://github.com/everlst/WebNav.git
+    cd WebNav
     ```
 
-2. 在浏览器中加载扩展（见"快速开始"部分）
+2. 启动开发服务器
 
-3. 修改代码
+    ```bash
+    python3 server.py --host 127.0.0.1 --port 19792 --data-dir ./data
+    ```
+
+3. 访问 `http://127.0.0.1:19792/`
+
+4. 修改代码
     - 编辑 `js/script.js`、`css/style.css` 或 `newtab.html`
-    - 在扩展管理页面点击刷新按钮
-    - 打开新标签页查看效果
+    - 刷新页面查看效果
 
-4. 调试
-    - 右键点击新标签页 → 检查
-    - 使用 Chrome DevTools 调试
+5. 调试
+    - 打开浏览器开发者工具（F12）
+    - 使用 Console 和 Network 面板调试
+
+#### 构建 Docker 镜像
+
+```bash
+docker build -t webnav:latest .
+```
+
+多平台构建：
+
+```bash
+docker buildx build --platform linux/amd64,linux/arm64 -t evlst/webnav:latest --push .
+```
 
 ---
 
@@ -559,76 +492,70 @@ const GIST_JPEG_INITIAL_QUALITY = 0.85; // JPEG 压缩初始质量
 - **解决**：
     - 使用"自定义图标"功能上传本地图片
     - 或使用"纯色+文字"创建简单图标
+    - 在设置中使用"检查并重试"功能批量重试未缓存图标
 
 #### 2. 背景图片为什么不显示？
 
 - **原因**：
     - 图片格式不支持
     - 图片链接失效
-    - 浏览器存储配额已满
-    - 受服务商限制，图片尺寸太大
+    - 图片文件过大导致上传超时
 - **解决**：
     - 确保图片格式为 jpg/png/webp/avif/gif
-    - 使用图片链接模式（无大小限制）
-    - 检查浏览器存储空间（`edge://settings/storageAccessPermissions`）
-    - 使用自建的 WebDav 服务（已验证稳定性），或使用更小文件大小的图片
+    - 使用图片链接模式时确保链接可访问
+    - 大图片建议先压缩再上传
 
-#### 3. WebDAV 同步失败怎么办？
+#### 3. 如何查看管理员令牌？
 
-- **检查项**：
-    - 文件地址是否正确（直接指向 JSON 文件）
-    - 用户名和密码是否正确
-    - 网络是否可访问 WebDAV 服务器
-    - WebDAV 账号是否有读写权限
-- **调试方法**：
-    - 打开浏览器控制台（F12）查看错误信息
-    - 尝试在浏览器地址栏直接访问文件地址
+- 首次通过 Web 界面创建管理员时会显示令牌
+- 通过环境变量创建时，令牌会输出在容器日志中：`docker logs webnav`
+- 令牌丢失后，可在管理面板中重新生成
 
 #### 4. 数据会丢失吗？
 
-- **本地存储**：
-    - 数据保存在浏览器扩展存储区域
-    - 卸载扩展会清空数据
-    - 建议定期导出备份
-- **远程同步**：
-    - WebDAV/Gist 会保留远程副本
-    - 可随时从远程恢复
+- 数据存储在 SQLite 数据库中，位于挂载的 `/data` 目录
+- 只要宿主机的挂载目录数据完好，重启/更新容器不会丢失数据
+- 建议定期通过"导出数据"功能备份
 
 #### 5. 如何迁移到其他设备？
 
-- **方法 1**：导出/导入
-    - 在旧设备导出数据（JSON 文件）
-    - 在新设备导入数据
-- **方法 2**：使用同步功能
-    - 在旧设备配置 WebDAV/Gist 同步
-    - 在新设备配置相同的同步账号
-    - 选择"云端覆盖本地"
+1. 在旧设备上导出数据（设置 → 数据转移 → 导出数据），下载 ZIP 文件
+2. 在新设备上部署 WebNav
+3. 导入 ZIP 文件（设置 → 数据转移 → 导入数据），选择"覆盖"模式
 
-#### 6. 扩展与其他新标签页扩展冲突？
+或直接复制 `/data/webnav.db` 数据库文件到新设备的挂载目录。
 
-- 浏览器只允许一个扩展覆盖新标签页
-- 禁用其他新标签页扩展即可
+#### 6. 如何配置反向代理？
 
-#### 7. Gist 同步背景图很慢怎么办？
+在 Nginx 等反向代理后使用时，需要配置以下内容：
 
-- **原因**：
-    - Gist 将图片存储为 Base64 文本格式，大图片会导致：
-        - 体积增加约 33%（Base64 编码开销）
-        - 同步速度明显变慢
-        - 浏览器解码 Base64 耗时较长
-- **解决方案**：
-    - **方案 1**：选择更小体积的图片
-    - **方案 2**：切换到 WebDAV 存储（支持二进制，性能更好，**无大小限制**）
-    - **方案 3**：切换至本地模式，使用图床服务（如 imgur.com、sm.ms）+ "图片链接"模式（无大小限制，加载最快）
+```nginx
+location / {
+    proxy_pass http://127.0.0.1:19792;
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_set_header X-Forwarded-Host $host;
+    client_max_body_size 50M;
+}
+```
+
+同时在 WebNav 设置页面中配置"自定义访问域名"为你的外部域名。
+
+#### 7. 多用户的数据是否隔离？
+
+- 是的，每个用户拥有独立的书签、分类和设置空间
+- 管理员无法查看其他用户的书签数据
+- 删除用户会同时清除该用户的所有数据
 
 #### 8. 如何备份数据？
 
 - **手动备份**：
-    - 打开设置 → 数据转移 → 导出数据
-    - 保存 JSON 文件到安全位置
-- **自动备份**：
-    - 使用 WebDAV/Gist 同步
-    - 定期检查远程数据
+    - 设置 → 数据转移 → 导出数据
+    - 保存 ZIP 文件到安全位置
+- **文件备份**：
+    - 直接备份宿主机挂载目录下的 `webnav.db` 文件
 
 ---
 
@@ -657,7 +584,7 @@ const GIST_JPEG_INITIAL_QUALITY = 0.85; // JPEG 压缩初始质量
 ### 📮 联系方式
 
 - GitHub：[@everlst](https://github.com/everlst)
-- Issues：[提交问题](https://github.com/everlst/MyLocalNewTab/issues)
+- Issues：[提交问题](https://github.com/everlst/WebNav/issues)
 
 ---
 
@@ -667,19 +594,17 @@ const GIST_JPEG_INITIAL_QUALITY = 0.85; // JPEG 压缩初始质量
 
 ### Disclaimer
 
-This project is 100% coded by AI. Thanks to Claude Sonnet 4.5, Gemini3 Pro, and gpt-5.1-Codex-Max for their great support.
+This project is 100% coded by AI. Thanks to Claude Sonnet 4.5, Claude Opus 4.5, Gemini3 Pro, and gpt-5.1-Codex-Max for their great support.
 
 ### 📋 Table of Contents
 
 - [Features](#-features)
-- [Quick Start](#-quick-start)
-- [Detailed Feature Description](#-detailed-feature-description)
-- [Key Configuration Constants](#-key-configuration-constants)
-- [Data Synchronization](#-data-synchronization)
-- [Development Guide](#-development-guide)
-- [FAQ](#-faq)
-- [License](#-license)
-- [Contact](#-contact)
+- [Quick Start](#-quick-start-1)
+- [Detailed Feature Description](#-detailed-feature-description-1)
+- [Development Guide](#-development-guide-1)
+- [FAQ](#-faq-1)
+- [License](#-license-1)
+- [Contact](#-contact-1)
 
 ---
 
@@ -690,9 +615,8 @@ This project is 100% coded by AI. Thanks to Claude Sonnet 4.5, Gemini3 Pro, and 
 - **📑 Smart Bookmark Management**
     - Support for both bookmarks and folders
     - Drag-and-drop sorting with long-press activation
-    - Nested folder support, drag to folder for organization
+    - Nested folder support (up to 3 levels), drag to folder for organization
     - Custom bookmark icons (auto-fetch Favicon / custom upload / solid color + text)
-    - Multi-level icon fallback strategy for stable display
 
 - **🗂️ Category System**
     - Unlimited categories with sidebar management
@@ -703,51 +627,62 @@ This project is 100% coded by AI. Thanks to Claude Sonnet 4.5, Gemini3 Pro, and 
     - Support for Google, Bing, Baidu, Yahoo
     - Quick search engine switching
     - Integrated search bar at the top
+    - Sidebar bookmark search: real-time filtering of matching bookmark titles and URLs
 
 - **🎨 Custom Background**
-    - **Local Mode**: Upload local images or use image URLs
-    - **Cloud Mode**: Auto-sync background from WebDAV/Gist
-    - Adjustable opacity (0-100%)
+    - Upload local images or use image URLs
+    - Adjustable background opacity (0-100%)
     - Support for multiple image formats (jpg/png/webp/avif/gif)
     - Real-time preview
 
-#### 💾 Data Storage & Sync
+- **🎚️ UI Opacity**
+    - Adjustable opacity for sidebar, cards, modals and other UI components (40-100%)
 
-Four storage options for different use cases:
+#### 👥 Multi-User System
 
-1. **Browser Storage** (Default)
-    - Data saved in extension-specific `storage.local`
-    - Bound to current device/browser profile only
-    - Unlimited capacity, supports many bookmarks and large background images
-    - Physical path: `Local Extension Settings/<Extension ID>` in Edge user data directory
+- **User Authentication**
+    - Session Cookie-based login authentication
+    - First-time setup via Web UI or environment variables to create admin
+    - Login rate limiting (max 10 failures within 10 minutes)
 
-2. **Account Sync**
-    - Auto-sync via browser account's `chrome.storage.sync`
-    - Suitable for multi-device sharing
-    - Limited by browser sync quota (~100KB)
+- **Role Management**
+    - Admin: can access admin panel, manage all users
+    - User: independent bookmark and settings space
 
-3. **WebDAV Sync**
-    - Support for any WebDAV-compatible service (Nextcloud, Nutstore, etc.)
-    - Requires internet-accessible WebDAV endpoint
-    - Support for HTTPS + Basic Authentication
-    - **No size limit for background images**, supports binary storage
-    - Example: `https://dav.example.com/remote.php/dav/files/<user>/MyLocalNewTab-data.json`
+- **User Profile**
+    - Users can modify their own username and password
+    - Option to invalidate other device sessions after password change
 
-4. **GitHub Gist Sync**
-    - Ensure you can access the repository using git to avoid permission or network issues
-    - Use GitHub Personal Access Token (requires `gist` permission)
-    - Specify existing Gist ID, or leave empty to auto-create private Gist
-    - Default filename `MyLocalNewTab-data.json`, customizable
-    - **Background image limit**: Max 50MB
-    - Token and Gist ID stored locally only
+#### ��️ Admin Panel
+
+- **User Management**: Create/delete users, change roles, reset passwords
+- **Audit Logs**: Record all admin operations with pagination and periodic cleanup
+- **Security Settings**: Admin token regeneration
+- **Access**: via `/admin?token=<admin-token>`
+
+#### 💾 Data Storage
+
+- **SQLite Persistence**
+    - Bookmark data and settings stored in SQLite database
+    - Background images stored as database BLOBs
+    - Icon cache stored as database BLOBs, accessible via `/assets/<id>.<ext>`
+    - Complete data isolation per user
+
+- **Automatic Resource Cleanup**
+    - Auto-cleanup of unreferenced assets older than 30 days on startup
+    - Manual resource cleanup supported
 
 #### 📤 Data Import/Export
 
-- **Export**: JSON format for backup or migration
-- **Import**: Two modes supported
-    - **Merge Mode**: Append to existing data (no duplicate URLs)
-    - **Overwrite Mode**: Replace all current data
-- **Compatibility**: Support for importing JSON from this extension, .data format from WeTab, and standard bookmark HTML files from browsers
+- **Export**: ZIP archive containing `data.json` and all referenced icon assets
+- **Import**: Multiple formats supported
+    - WebNav exported ZIP archives (with icon assets)
+    - WebNav legacy exported JSON format
+    - WeTab exported .data format
+    - Edge/Chrome/Safari exported bookmark HTML files
+- **Import Modes**:
+    - **Merge**: Append to existing data (no duplicate URLs)
+    - **Overwrite**: Replace all current data
 
 #### 🎭 User Experience
 
@@ -756,35 +691,89 @@ Four storage options for different use cases:
 - **Drag & Drop**:
     - Bookmark cards: Long-press to activate drag (with visual feedback)
     - Category list: Long-press to activate drag
-    - Support for cross-folder dragging
+    - Cross-folder dragging supported
     - Drag to folder card for auto-organization
     - Real-time placeholder hints
-- **Icon Caching**: Auto-cache website icons for faster loading
-- **View Transitions API**: Support for native browser page transitions
+- **Icon Caching**: Auto-cache website icons to database for faster loading
+- **Custom Domain**: Support custom access domain for reverse proxy setups
+- **Responsive Design**: Adapts to mobile and desktop
 
 ---
 
 ### 🚀 Quick Start
 
-#### Installation Steps
+#### Docker Deployment (Recommended)
 
-1. **Download the project**
+##### Using Docker Compose
 
-    ```bash
-    git clone https://github.com/everlst/MyLocalNewTab.git
-    cd MyLocalNewTab
+1. Create `docker-compose.yml`:
+
+    ```yaml
+    version: "3.8"
+
+    services:
+      webnav:
+        image: evlst/webnav:latest
+        container_name: webnav
+        ports:
+          - "19792:19792"
+        volumes:
+          - ./data:/data
+        environment:
+          - WEBNAV_ADMIN_USER=admin         # Optional: auto-create admin
+          - WEBNAV_ADMIN_PASSWORD=admin123   # Optional: admin password
+        restart: always
     ```
 
-2. **Load the extension**
-    - Open Edge/Chrome browser
-    - Visit `edge://extensions/` (Edge) or `chrome://extensions/` (Chrome)
-    - Enable "Developer mode"
-    - Click "Load unpacked"
-    - Select the `MyLocalNewTab` folder
+2. Start the service:
 
-3. **Start using**
-    - Open a new tab, the extension will activate automatically
-    - Default bookmarks include Google, Bilibili, GitHub
+    ```bash
+    docker compose up -d
+    ```
+
+3. Visit `http://<IP>:19792/`
+
+##### Using Docker Command
+
+```bash
+docker run -d \
+  --name webnav \
+  -p 19792:19792 \
+  -v /path/to/webnav-data:/data \
+  -e WEBNAV_ADMIN_USER=admin \
+  -e WEBNAV_ADMIN_PASSWORD=admin123 \
+  --restart unless-stopped \
+  evlst/webnav:latest
+```
+
+#### First-Time Setup
+
+Two ways to create an admin account after starting:
+
+1. **Environment Variables (Recommended)**: Automatically create admin via `WEBNAV_ADMIN_USER` and `WEBNAV_ADMIN_PASSWORD`. The admin token will be printed in container logs.
+
+2. **Web Interface**: Without environment variables, the first visit will show an admin account creation wizard. After creation, the admin token will be displayed — **make sure to save it**.
+
+> ⚠️ **Admin Token** is used to access the admin panel (`/admin?token=<token>`). It cannot be viewed again after closing the creation window. Check container logs or regenerate in admin panel.
+
+#### Data Persistence
+
+| Item      | Container Path       | Description                              |
+| --------- | -------------------- | ---------------------------------------- |
+| Database  | `/data/webnav.db`    | SQLite database, contains all data       |
+| Mount     | `/data`              | Must be mounted to host for persistence  |
+
+#### Browser Extension Mode (Optional)
+
+This project also supports running as a Chrome/Edge browser extension:
+
+1. Download the project source code
+2. Open `edge://extensions/` or `chrome://extensions/`
+3. Enable "Developer mode"
+4. Click "Load unpacked" and select the project folder
+5. Open a new tab to use
+
+> Note: In browser extension mode, data is stored in browser `storage.local`. It runs in single-user offline mode without admin panel or multi-user features.
 
 ---
 
@@ -802,7 +791,7 @@ Four storage options for different use cases:
     - **URL** (URL type only): Complete website URL
     - **Title**: Display name
     - **Icon** (URL type only):
-        - Auto-fetch Favicon: Automatically get HD icons from multiple sources
+        - Auto-fetch Favicon: Automatically get HD icons from website
         - Custom icon: Upload local image or use solid color + text
     - **Category**: Select category
 
@@ -849,7 +838,7 @@ Four storage options for different use cases:
 
 ##### Reorder Categories
 
-- Long-press category name for 90ms to activate drag
+- Long-press category name to activate drag
 - Drag to target position
 - Release to complete reordering
 
@@ -859,11 +848,7 @@ Four storage options for different use cases:
 
 - **Switch search engine**: Click dropdown menu on the left of search bar
 - **Search**: Enter keywords in search bar, press Enter
-- **Supported search engines**:
-    - Google (default)
-    - Bing
-    - Baidu
-    - Yahoo
+- **Supported search engines**: Google (default), Bing, Baidu, Yahoo
 
 ##### Bookmark Search
 
@@ -875,286 +860,109 @@ Four storage options for different use cases:
 
 #### Background Settings
 
-##### Local Mode
-
 1. Open Settings → Appearance → Background Settings
-2. Select "Local"
-3. Choose upload method:
-    - **Local Upload**: Select image file
-    - **Image Link**: Paste image URL (recommended for 4K users, no size limit)
-4. Adjust opacity (0-100%)
-5. Real-time preview
+2. Choose upload method:
+    - **Local Upload**: Select image file, uploaded to database for persistence
+    - **Image Link**: Paste image URL, auto-downloaded and saved to database
+3. Adjust background opacity (0-100%)
+4. Real-time preview
 
-> **⚠️ Gist Background Image Performance Notice**  
-> Gist stores images as Base64 text format with the following limitations:
->
-> - Base64 encoding increases size by approximately 33%
-> - Large images significantly slow down sync and loading
-> - Hard limit: 50MB (exceeding this will be rejected)
-> - **WebDAV has no size limit**, supports binary storage, better performance, recommended for large images
+#### Admin Panel
 
-##### Cloud Mode
+Access the admin panel via `/admin?token=<admin-token>`, admin only.
 
-1. Open Settings → Appearance → Background Settings
-2. Select "Cloud Sync"
-3. Ensure WebDAV or Gist sync is configured
-4. Click "Refresh Cloud" or "Upload/Modify"
-5. Extension will auto-search for `background.(jpg|png|webp|avif|gif)` in remote data directory
+##### User Management
 
-#### Settings Page
+- **Create User**: Specify username, password, and role (user/admin)
+- **Delete User**: Delete non-admin users (all user data will be cleared)
+- **Role Switch**: Switch between admin and user roles (at least one admin required)
+- **Password Reset**: Reset user passwords
 
-Click the gear button ⚙ in the bottom-right corner to open settings.
+##### Audit Logs
 
-##### Appearance Settings
+- Records all admin operations (create user, delete user, role change, password reset, etc.)
+- Pagination support
+- Export and cleanup old logs by number of days
 
-- **Background**: See "Background Settings" section
-- **Opacity**: Drag slider to adjust (0-100%)
-- **Real-time preview**: What you see is what you get
+##### Security Settings
 
-##### Data Storage Location
-
-Choose one of four storage methods:
-
-1. **Browser Storage** (Recommended)
-    - This device only
-    - Unlimited capacity
-    - Data saved in extension-specific storage area
-
-2. **Account Sync**
-    - Cross-device sync
-    - ~100KB capacity limit
-    - Use browser storage or remote sync if data is too large
-
-3. **WebDAV Sync**
-    - Configuration:
-        - **File URL**: Complete URL pointing to JSON file
-        - **Username**: WebDAV account
-        - **Password**: WebDAV password or app-specific password
-    - Click "Apply Configuration" to verify
-    - After successful verification, choose sync direction:
-        - **Local to Cloud**: Upload local data to remote
-        - **Merge and Upload**: Merge local and remote data
-        - **Cloud to Local**: Download remote data to overwrite local
-
-4. **GitHub Gist Sync** (Recommended)
-    - Configuration:
-        - **GitHub Token**: [Create Token](https://github.com/settings/tokens) (only `gist` permission needed)
-        - **Gist ID**: Leave empty to auto-create
-        - **Filename**: Default `MyLocalNewTab-data.json`
-    - Click "Apply Configuration" to verify
-    - After successful verification, choose sync direction
-
-##### Data Transfer
-
-- **Export Data**: Click "Export Data" button to download JSON file
-- **Import Data**:
-    1. Select data source:
-        - JSON data exported by current extension
-        - Data exported by WeTab (.data format)
-        - Bookmark HTML files exported by Edge/Chrome/Safari
-    2. Select import mode:
-        - **Merge**: Append to existing data (deduplicate)
-        - **Overwrite**: Replace all current data
-    3. Click "Import Data", select file
-
-##### Import Browser Bookmarks
-
-This extension supports importing standard bookmark HTML files exported from Edge/Chrome/Safari browsers.
-
-**How to export browser bookmarks:**
-
-1. **Edge/Chrome**:
-    - Open `edge://favorites/` or `chrome://bookmarks/`
-    - Click `⋯` in top-right corner → Export bookmarks
-    - Save as HTML file
-
-2. **Safari**:
-    - File → Export Bookmarks
-    - Save as HTML file
-
-**Import steps:**
-
-1. Open Settings → Data Transfer → Import Data
-2. Select data source: `Bookmarks exported by Edge/Chrome/Safari`
-3. Select import mode (Merge/Overwrite)
-4. Choose HTML bookmark file
-
-**Import notes:**
-
-- Supports folder structure (converted to extension folders)
-- Auto-extracts website icons (Favicons)
-- Folders imported according to browser hierarchy
+- Regenerate admin token (old token invalidated immediately)
 
 ---
 
-### ⚙️ Key Configuration Constants
+### 🔧 Environment Variables
 
-**Storage Keys**:
-
-```javascript
-const STORAGE_KEYS = {
-	DATA: "MyLocalNewTabData",
-	SETTINGS: "MyLocalNewTabSettings",
-	BACKGROUND_IMAGE: "MyLocalNewTabBgImage",
-};
-```
-
-**Sync Configuration**:
-
-```javascript
-const REMOTE_FETCH_TIMEOUT = 12000; // 12 second timeout
-const DEFAULT_REMOTE_FILENAME = "MyLocalNewTab-data.json";
-const BACKGROUND_EXTENSIONS = ["jpg", "jpeg", "png", "webp", "avif", "gif"];
-```
-
-**Cache Configuration**:
-
-```javascript
-const MAX_CACHED_ICON_BYTES = 500 * 1024; // Max 500KB per icon
-```
-
-**Drag Configuration**:
-
-```javascript
-const DRAG_LONG_PRESS_MS = 90; // 90ms long-press to activate drag
-```
-
-**Gist Background Image Configuration**:
-
-```javascript
-const GIST_IMAGE_MAX_BYTES = 10 * 1024 * 1024; // 10MB compression target
-const GIST_HARD_LIMIT = 50 * 1024 * 1024; // 50MB hard limit
-const GIST_COMPRESS_THRESHOLD = 10 * 1024 * 1024; // Prompt compression above 10MB
-const GIST_IMAGE_MAX_WIDTH = 3840; // 4K resolution cap
-const GIST_JPEG_INITIAL_QUALITY = 0.85; // JPEG compression initial quality
-```
-
----
-
-### 🔄 Data Synchronization
-
-#### WebDAV Sync Detailed Configuration
-
-##### Service Examples
-
-- **Nextcloud**: Open-source private cloud storage
-- **Nutstore**: Domestic WebDAV service (坚果云)
-- **Synology NAS**: Self-hosted WebDAV server
-- **Others**: Any service supporting WebDAV protocol
-
-##### Configuration Steps
-
-1. **Prepare WebDAV Service**
-    - Ensure internet accessibility (or use in local network)
-    - Enable WebDAV protocol
-    - Create user account with read/write permissions
-
-2. **Get Configuration Info**
-    - **File URL**: Complete JSON file URL
-        - Example (Nextcloud): `https://cloud.example.com/remote.php/dav/files/username/MyLocalNewTab-data.json`
-        - Example (Nutstore): `https://dav.jianguoyun.com/dav/MyLocalNewTab-data.json`
-    - **Username**: WebDAV account
-    - **Password**: WebDAV password or app-specific password (recommended)
-
-3. **Configure in Extension**
-    - Open Settings → Data Storage Location → Select WebDAV Sync
-    - Fill in file URL, username, password
-    - Click "Apply Configuration" to verify connection
-
-4. **Choose Sync Direction**
-    - After successful verification, choose one-time sync method:
-        - **Local to Cloud**: Upload local data
-        - **Merge and Upload**: Merge local and remote data
-        - **Cloud to Local**: Download remote data
-
-5. **Auto Sync**
-    - After first sync, subsequent operations will auto-use this mode
-    - Auto-upload to WebDAV on each save
-
-##### Common Issues
-
-- **401 Unauthorized**: Incorrect username or password
-- **404 Not Found**: File path doesn't exist (will auto-create on first sync)
-- **403 Forbidden**: Insufficient account permissions
-- **Timeout**: Unstable network or slow server response
-
-#### GitHub Gist Sync Detailed Configuration
-
-##### Configuration Steps
-
-1. **Create Personal Access Token**
-    - Visit [GitHub Token Settings](https://github.com/settings/tokens)
-    - Click "Generate new token" → "Generate new token (classic)"
-    - Check `gist` permission (only this permission needed)
-    - Generate and copy Token (format: `ghp_xxx` or `github_pat_xxx`)
-
-2. **Configure in Extension**
-    - Open Settings → Data Storage Location → Select GitHub Gist Sync
-    - Fill in GitHub Token
-    - Gist ID:
-        - **Leave empty**: Auto-create private Gist on first save
-        - **Fill in**: Use existing Gist (get from Gist URL)
-    - Filename: Default `MyLocalNewTab-data.json`, customizable
-
-3. **Verify and Sync**
-    - Click "Apply Configuration" to verify Token
-    - Choose sync direction (same as WebDAV)
-
-##### Security Notes
-
-- Token and Gist ID stored locally in browser only
-- Recommend using Fine-grained Token with limited permissions
-- Regularly rotate Token for better security
+| Variable                | Default | Description                         |
+| ----------------------- | ------- | ----------------------------------- |
+| `WEBNAV_DATA_DIR`       | `/data` | Data directory path                 |
+| `WEBNAV_ADMIN_USER`     | (empty) | Username for auto-created admin     |
+| `WEBNAV_ADMIN_PASSWORD` | (empty) | Password for auto-created admin     |
 
 ---
 
 ### 👨‍💻 Development Guide
 
-#### Code Structure
+#### Project Structure
 
-**Main JavaScript Modules**:
+```
+WebNav/
+├── server.py           # Python backend server (HTTP + SQLite)
+├── newtab.html         # Main page
+├── admin.html          # Admin panel page
+├── manifest.json       # Chrome extension config (optional browser extension mode)
+├── Dockerfile          # Docker build file
+├── docker-compose.yml  # Docker Compose configuration
+├── css/
+│   └── style.css       # Stylesheets
+├── js/
+│   ├── script.js       # Frontend main logic
+│   └── chrome-adapter.js  # Browser extension adapter layer
+├── default_icons/      # Default bookmark icons
+└── icons/              # Extension icons
+```
 
-- **Data Management**:
-    - `loadData()` / `saveData()`: Data read/write
-    - `normalizeDataStructure()`: Data format validation
-- **Bookmark Operations**:
-    - `findBookmarkLocation()`: Locate bookmark
-    - `moveBookmarkTo()`: Move bookmark
-    - `removeBookmarkById()`: Delete bookmark
-- **Drag System**:
-    - `setupBookmarkCardDrag()`: Initialize drag
-    - `dragState`: Drag state management
-- **Icon System**:
-    - `generateHighResIconMeta()`: Generate icon source list
-    - `cacheIconIfNeeded()`: Cache icon
-    - `resolveBookmarkIconSource()`: Resolve icon source
-- **Sync System**:
-    - `loadDataFromWebDAV()` / `saveDataToWebDAV()`
-    - `loadDataFromGist()` / `saveDataToGist()`
-- **Render System**:
-    - `renderApp()`: Render entire app
-    - `renderCategories()`: Render category list
-    - `renderBookmarks()`: Render bookmark grid
+#### Tech Stack
+
+- **Backend**: Python 3.12 + `http.server` + SQLite (no third-party dependencies)
+- **Frontend**: Vanilla HTML/CSS/JavaScript (no frameworks)
+- **Deployment**: Docker (`python:3.12-slim` base image)
 
 #### Local Development
 
 1. Clone the project
 
     ```bash
-    git clone https://github.com/everlst/MyLocalNewTab.git
-    cd MyLocalNewTab
+    git clone https://github.com/everlst/WebNav.git
+    cd WebNav
     ```
 
-2. Load extension in browser (see "Quick Start" section)
+2. Start development server
 
-3. Modify code
+    ```bash
+    python3 server.py --host 127.0.0.1 --port 19792 --data-dir ./data
+    ```
+
+3. Visit `http://127.0.0.1:19792/`
+
+4. Modify code
     - Edit `js/script.js`, `css/style.css`, or `newtab.html`
-    - Click refresh button on extension management page
-    - Open new tab to see changes
+    - Refresh the page to see changes
 
-4. Debug
-    - Right-click new tab page → Inspect
-    - Use Chrome DevTools for debugging
+5. Debug
+    - Open browser developer tools (F12)
+    - Use Console and Network panels for debugging
+
+#### Build Docker Image
+
+```bash
+docker build -t webnav:latest .
+```
+
+Multi-platform build:
+
+```bash
+docker buildx build --platform linux/amd64,linux/arm64 -t evlst/webnav:latest --push .
+```
 
 ---
 
@@ -1166,79 +974,70 @@ const GIST_JPEG_INITIAL_QUALITY = 0.85; // JPEG compression initial quality
 - **Solution**:
     - Use "Custom Icon" feature to upload local image
     - Or use "Solid Color + Text" to create simple icon
+    - Use "Check & Retry" feature in settings to batch retry uncached icons
 
 #### 2. Why doesn't the background image display?
 
 - **Reason**:
     - Unsupported image format
     - Invalid image link
-    - Browser storage quota full
-    - Service provider restrictions
+    - Upload timeout for oversized images
 - **Solution**:
     - Ensure image format is jpg/png/webp/avif/gif
-    - Use image link mode (no size limit)
-    - Check browser storage space (`edge://settings/storageAccessPermissions`)
-    - Use self-hosted WebDAV service (verified stability)
+    - When using image link mode, ensure the link is accessible
+    - Compress large images before uploading
 
-#### 3. What if WebDAV sync fails?
+#### 3. How to find the admin token?
 
-- **Check**:
-    - Is file URL correct (pointing directly to JSON file)
-    - Are username and password correct
-    - Is WebDAV server accessible via network
-    - Does WebDAV account have read/write permissions
-- **Debug**:
-    - Open browser console (F12) to view error messages
-    - Try accessing file URL directly in browser address bar
+- Displayed when first creating admin via Web interface
+- Printed in container logs when created via environment variables: `docker logs webnav`
+- If lost, regenerate in admin panel
 
 #### 4. Will data be lost?
 
-- **Local Storage**:
-    - Data saved in browser extension storage area
-    - Uninstalling extension will clear data
-    - Recommend regular export backups
-- **Remote Sync**:
-    - WebDAV/Gist keeps remote copies
-    - Can restore from remote anytime
+- Data is stored in SQLite database in the mounted `/data` directory
+- As long as the host mount directory is intact, restarting/updating containers won't lose data
+- Recommend regular backups via "Export Data" feature
 
 #### 5. How to migrate to another device?
 
-- **Method 1**: Export/Import
-    - Export data on old device (JSON file)
-    - Import data on new device
-- **Method 2**: Use sync feature
-    - Configure WebDAV/Gist sync on old device
-    - Configure same sync account on new device
-    - Choose "Cloud to Local"
+1. Export data on old device (Settings → Data Transfer → Export Data), download ZIP file
+2. Deploy WebNav on new device
+3. Import ZIP file (Settings → Data Transfer → Import Data), select "Overwrite" mode
 
-#### 6. Extension conflicts with other new tab extensions?
+Or directly copy the `/data/webnav.db` database file to the new device's mount directory.
 
-- Browser only allows one extension to override new tab page
-- Disable other new tab extensions
+#### 6. How to configure reverse proxy?
 
-#### 7. Gist background sync is slow, what to do?
+When using behind Nginx or other reverse proxies:
 
-- **Reason**:
-    - Gist stores images as Base64 text, large images cause:
-        - ~33% size increase (Base64 encoding overhead)
-        - Noticeably slower sync
-        - Browser takes time to decode Base64
-- **Solutions**:
-    - **Option 1**: Choose compression when uploading (auto-prompted for files >10MB)
-    - **Option 2**: Switch to WebDAV storage (binary support, better performance, **no size limit**)
-    - **Option 3**: Use image hosting services (e.g., imgur.com, sm.ms) + "Image Link" mode (no size limit, fastest)
-- **Best Practices**:
-    - Gist is suitable for bookmark data (text), not ideal for large images
-    - Background image recommendation: Image hosting URL > WebDAV (unlimited) > Gist (≤10MB or compressed)
+```nginx
+location / {
+    proxy_pass http://127.0.0.1:19792;
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_set_header X-Forwarded-Host $host;
+    client_max_body_size 50M;
+}
+```
+
+Also configure "Custom Access Domain" in WebNav settings to your external domain.
+
+#### 7. Is multi-user data isolated?
+
+- Yes, each user has independent bookmark, category, and settings space
+- Admins cannot view other users' bookmark data
+- Deleting a user also clears all of their data
 
 #### 8. How to backup data?
 
 - **Manual Backup**:
-    - Open Settings → Data Transfer → Export Data
-    - Save JSON file to safe location
-- **Auto Backup**:
-    - Use WebDAV/Gist sync
-    - Regularly check remote data
+    - Settings → Data Transfer → Export Data
+    - Save ZIP file to safe location
+- **File Backup**:
+    - Directly backup the `webnav.db` file in the host mount directory
 
 ---
 
@@ -1268,4 +1067,4 @@ See [LICENSE](LICENSE) for full details.
 ### 📮 Contact
 
 - GitHub: [@everlst](https://github.com/everlst)
-- Issues: [Submit Issue](https://github.com/everlst/MyLocalNewTab/issues)
+- Issues: [Submit Issue](https://github.com/everlst/WebNav/issues)

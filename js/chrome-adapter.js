@@ -60,11 +60,21 @@
         const response = await fetch(resolveUrl(url), {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
+            credentials: 'same-origin',
             body: JSON.stringify(payload || {})
         });
         if (!response.ok) {
+            if (response.status === 401) {
+                // Session expired or not logged in — dispatch event for UI handling
+                window.dispatchEvent(new CustomEvent('webnav:unauthorized'));
+            }
             const text = await response.text().catch(() => '');
-            throw new Error(text || `HTTP ${response.status}`);
+            let errorMsg = text || `HTTP ${response.status}`;
+            try {
+                const errJson = JSON.parse(text);
+                if (errJson.error) errorMsg = errJson.error;
+            } catch (_) {}
+            throw new Error(errorMsg);
         }
         return response.json();
     }
@@ -86,9 +96,12 @@
                         }
                     })
                     .catch((error) => {
+                        console.error('chrome.storage.' + area + '.get failed:', error);
                         setLastError(error);
                         if (typeof callback === 'function') {
-                            callback({});
+                            // Inject a hidden marker so callers can distinguish
+                            // "no data stored" ({}) from "request failed".
+                            callback({ __storageError: true });
                         }
                     });
             },
@@ -101,6 +114,7 @@
                         }
                     })
                     .catch((error) => {
+                        console.error('chrome.storage.' + area + '.set failed:', error);
                         setLastError(error);
                         if (typeof callback === 'function') {
                             callback();

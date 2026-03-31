@@ -1,0 +1,785 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>WebNav 管理面板</title>
+    <style>
+        :root {
+            --bg: #f5f5f5;
+            --card-bg: #fff;
+            --text: #333;
+            --text-secondary: #666;
+            --border: #e0e0e0;
+            --primary: #4285f4;
+            --primary-hover: #3367d6;
+            --danger: #e53935;
+            --danger-hover: #c62828;
+            --success: #43a047;
+            --warning: #f57c00;
+            --radius: 10px;
+        }
+        @media (prefers-color-scheme: dark) {
+            :root {
+                --bg: #1a1a2e;
+                --card-bg: #22223a;
+                --text: #e0e0e0;
+                --text-secondary: #aaa;
+                --border: #333355;
+            }
+        }
+        * { box-sizing: border-box; margin: 0; padding: 0; }
+        body {
+            font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+            background: var(--bg);
+            color: var(--text);
+            min-height: 100vh;
+        }
+        .admin-header {
+            background: var(--card-bg);
+            border-bottom: 1px solid var(--border);
+            padding: 16px 24px;
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            position: sticky;
+            top: 0;
+            z-index: 100;
+        }
+        .admin-header h1 {
+            font-size: 18px;
+            font-weight: 600;
+        }
+        .admin-header-actions {
+            display: flex;
+            gap: 10px;
+            align-items: center;
+        }
+        .admin-header-actions a,
+        .admin-header-actions button {
+            text-decoration: none;
+            padding: 7px 14px;
+            border-radius: 6px;
+            font-size: 13px;
+            cursor: pointer;
+            border: 1px solid var(--border);
+            background: var(--card-bg);
+            color: var(--text);
+            transition: background 0.2s;
+        }
+        .admin-header-actions a:hover,
+        .admin-header-actions button:hover {
+            background: var(--bg);
+        }
+        .admin-container {
+            max-width: 960px;
+            margin: 0 auto;
+            padding: 24px;
+        }
+        .admin-section {
+            background: var(--card-bg);
+            border: 1px solid var(--border);
+            border-radius: var(--radius);
+            margin-bottom: 24px;
+            overflow: hidden;
+        }
+        .admin-section-header {
+            padding: 16px 20px;
+            border-bottom: 1px solid var(--border);
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+        }
+        .admin-section-header h2 {
+            font-size: 15px;
+            font-weight: 600;
+        }
+        .btn {
+            padding: 7px 14px;
+            border-radius: 6px;
+            font-size: 13px;
+            cursor: pointer;
+            border: none;
+            transition: background 0.2s, transform 0.1s;
+        }
+        .btn:active { transform: scale(0.97); }
+        .btn-primary { background: var(--primary); color: #fff; }
+        .btn-primary:hover { background: var(--primary-hover); }
+        .btn-danger { background: var(--danger); color: #fff; }
+        .btn-danger:hover { background: var(--danger-hover); }
+        .btn-sm { padding: 4px 10px; font-size: 12px; }
+        .btn-outline {
+            background: transparent;
+            border: 1px solid var(--border);
+            color: var(--text);
+        }
+        .btn-outline:hover { background: var(--bg); }
+
+        /* Users table */
+        .users-table {
+            width: 100%;
+            border-collapse: collapse;
+        }
+        .users-table th,
+        .users-table td {
+            padding: 12px 16px;
+            text-align: left;
+            border-bottom: 1px solid var(--border);
+            font-size: 13px;
+        }
+        .users-table th {
+            background: var(--bg);
+            font-weight: 600;
+            font-size: 12px;
+            text-transform: uppercase;
+            color: var(--text-secondary);
+        }
+        .users-table tr:last-child td { border-bottom: none; }
+        .role-badge {
+            display: inline-block;
+            padding: 2px 8px;
+            border-radius: 4px;
+            font-size: 11px;
+            font-weight: 600;
+        }
+        .role-badge.admin {
+            background: rgba(255, 152, 0, 0.15);
+            color: var(--warning);
+        }
+        .role-badge.user {
+            background: rgba(66, 133, 244, 0.12);
+            color: var(--primary);
+        }
+        .username-info {
+            display: flex;
+            flex-direction: column;
+            gap: 2px;
+        }
+        .original-username {
+            font-size: 11px;
+            color: var(--text-secondary);
+        }
+        .action-group {
+            display: flex;
+            gap: 6px;
+            flex-wrap: wrap;
+        }
+
+        /* Create user form */
+        .create-user-form {
+            padding: 16px 20px;
+            display: flex;
+            gap: 10px;
+            align-items: flex-end;
+            flex-wrap: wrap;
+            border-top: 1px solid var(--border);
+        }
+        .form-field {
+            display: flex;
+            flex-direction: column;
+            gap: 4px;
+        }
+        .form-field label {
+            font-size: 12px;
+            color: var(--text-secondary);
+        }
+        .form-field input,
+        .form-field select {
+            padding: 7px 10px;
+            border: 1px solid var(--border);
+            border-radius: 6px;
+            font-size: 13px;
+            background: var(--card-bg);
+            color: var(--text);
+        }
+        .form-field input:focus,
+        .form-field select:focus {
+            outline: none;
+            border-color: var(--primary);
+        }
+
+        /* Logs */
+        .logs-toolbar {
+            padding: 12px 20px;
+            display: flex;
+            gap: 10px;
+            align-items: center;
+            flex-wrap: wrap;
+        }
+        .log-entry {
+            padding: 10px 20px;
+            border-bottom: 1px solid var(--border);
+            font-size: 13px;
+            display: flex;
+            gap: 12px;
+            align-items: flex-start;
+        }
+        .log-entry:last-child { border-bottom: none; }
+        .log-time {
+            color: var(--text-secondary);
+            font-size: 12px;
+            white-space: nowrap;
+            min-width: 140px;
+        }
+        .log-action {
+            font-weight: 600;
+            min-width: 100px;
+        }
+        .log-detail {
+            color: var(--text-secondary);
+            word-break: break-all;
+        }
+        .pagination {
+            padding: 12px 20px;
+            display: flex;
+            gap: 8px;
+            align-items: center;
+            justify-content: center;
+            border-top: 1px solid var(--border);
+        }
+        .pagination span {
+            font-size: 13px;
+            color: var(--text-secondary);
+        }
+
+        /* Cleanup dialog */
+        .dialog-overlay {
+            position: fixed;
+            inset: 0;
+            z-index: 9999;
+            background: rgba(0,0,0,0.45);
+            display: flex;
+            align-items: center;
+            justify-content: center;
+        }
+        .dialog-card {
+            background: var(--card-bg);
+            border-radius: var(--radius);
+            padding: 24px;
+            width: 400px;
+            max-width: 90vw;
+            box-shadow: 0 16px 48px rgba(0,0,0,0.25);
+        }
+        .dialog-card h3 {
+            margin-bottom: 16px;
+            font-size: 16px;
+        }
+        .dialog-card .form-field {
+            margin-bottom: 16px;
+        }
+        .dialog-actions {
+            display: flex;
+            gap: 8px;
+            justify-content: flex-end;
+        }
+
+        .toast {
+            position: fixed;
+            bottom: 24px;
+            left: 50%;
+            transform: translateX(-50%);
+            padding: 10px 20px;
+            border-radius: 8px;
+            font-size: 13px;
+            z-index: 10000;
+            box-shadow: 0 4px 16px rgba(0,0,0,0.2);
+            transition: opacity 0.3s;
+        }
+        .toast.success { background: var(--success); color: #fff; }
+        .toast.error { background: var(--danger); color: #fff; }
+
+        .empty-state {
+            padding: 40px 20px;
+            text-align: center;
+            color: var(--text-secondary);
+            font-size: 14px;
+        }
+
+        /* Password reset dialog */
+        .reset-pw-form {
+            display: flex;
+            gap: 8px;
+            align-items: flex-end;
+        }
+
+        @media (max-width: 640px) {
+            .admin-container { padding: 12px; }
+            .users-table th, .users-table td { padding: 8px 10px; font-size: 12px; }
+            .create-user-form { flex-direction: column; align-items: stretch; }
+            .log-entry { flex-direction: column; gap: 4px; }
+        }
+    </style>
+</head>
+<body>
+    <div class="admin-header">
+        <h1>WebNav 管理面板</h1>
+        <div class="admin-header-actions">
+            <a href="/">← 返回首页</a>
+            <button id="logoutBtn">退出登录</button>
+        </div>
+    </div>
+
+    <div class="admin-container">
+        <!-- Users Section -->
+        <div class="admin-section">
+            <div class="admin-section-header">
+                <h2>用户管理</h2>
+                <span id="userCount" style="font-size: 13px; color: var(--text-secondary);"></span>
+            </div>
+            <div style="overflow-x: auto;">
+                <table class="users-table">
+                    <thead>
+                        <tr>
+                            <th>用户名</th>
+                            <th>角色</th>
+                            <th>创建时间</th>
+                            <th>操作</th>
+                        </tr>
+                    </thead>
+                    <tbody id="usersTableBody">
+                        <tr><td colspan="4" class="empty-state">加载中...</td></tr>
+                    </tbody>
+                </table>
+            </div>
+            <div class="create-user-form" id="createUserForm">
+                <div class="form-field">
+                    <label>用户名</label>
+                    <input type="text" id="newUsername" placeholder="新用户名">
+                </div>
+                <div class="form-field">
+                    <label>密码</label>
+                    <input type="password" id="newPassword" placeholder="密码">
+                </div>
+                <div class="form-field">
+                    <label>角色</label>
+                    <select id="newRole">
+                        <option value="user">普通用户</option>
+                        <option value="admin">管理员</option>
+                    </select>
+                </div>
+                <button class="btn btn-primary" id="createUserBtn">创建用户</button>
+            </div>
+        </div>
+
+        <!-- Logs Section -->
+        <div class="admin-section">
+            <div class="admin-section-header">
+                <h2>审计日志</h2>
+                <button class="btn btn-outline btn-sm" id="cleanupLogsBtn">导出并清理旧日志</button>
+            </div>
+            <div id="logsContainer">
+                <div class="empty-state">加载中...</div>
+            </div>
+            <div class="pagination" id="logsPagination" style="display:none;">
+                <button class="btn btn-outline btn-sm" id="logsPrevBtn" disabled>上一页</button>
+                <span id="logsPageInfo">第 1 页</span>
+                <button class="btn btn-outline btn-sm" id="logsNextBtn" disabled>下一页</button>
+            </div>
+        </div>
+
+        <!-- Security Section -->
+        <div class="admin-section">
+            <div class="admin-section-header">
+                <h2>安全设置</h2>
+            </div>
+            <div style="padding: 20px;">
+                <p style="font-size: 13px; color: var(--text-secondary); margin-bottom: 16px;">
+                    管理令牌用于访问管理面板。重新生成后，旧令牌将立即失效，您需要使用新令牌重新访问。
+                </p>
+                <button class="btn btn-danger" id="regenerateTokenBtn">重新生成管理令牌</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- Dialogs will be created dynamically -->
+
+    <script>
+    (function() {
+        'use strict';
+
+        const ADMIN_TOKEN = new URLSearchParams(location.search).get('token') || '';
+
+        function appendToken(url) {
+            if (!ADMIN_TOKEN || !url.startsWith('/api/admin/')) return url;
+            const sep = url.includes('?') ? '&' : '?';
+            return url + sep + 'token=' + encodeURIComponent(ADMIN_TOKEN);
+        }
+
+        const API = {
+            async fetch(url, options = {}) {
+                const resp = await fetch(appendToken(url), { credentials: 'same-origin', ...options });
+                return resp;
+            },
+            async getJSON(url) {
+                const resp = await this.fetch(url);
+                if (resp.status === 401) { location.href = '/'; return null; }
+                if (resp.status === 403) { showToast('无权限访问', 'error'); return null; }
+                if (!resp.ok) { const d = await resp.json().catch(() => ({})); throw new Error(d.error || `HTTP ${resp.status}`); }
+                return resp.json();
+            },
+            async postJSON(url, body) {
+                const resp = await this.fetch(url, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(body)
+                });
+                if (resp.status === 401) { location.href = '/'; return null; }
+                return resp;
+            },
+            async putJSON(url, body) {
+                const resp = await this.fetch(url, {
+                    method: 'PUT',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(body)
+                });
+                if (resp.status === 401) { location.href = '/'; return null; }
+                return resp;
+            },
+            async delete(url) {
+                const resp = await this.fetch(url, { method: 'DELETE' });
+                if (resp.status === 401) { location.href = '/'; return null; }
+                return resp;
+            }
+        };
+
+        let currentAdmin = null;
+        let logsPage = 1;
+        const logsPageSize = 30;
+        let logsTotal = 0;
+
+        // ---- Toast ----
+        function showToast(msg, type = 'success') {
+            const existing = document.querySelector('.toast');
+            if (existing) existing.remove();
+            const el = document.createElement('div');
+            el.className = `toast ${type}`;
+            el.textContent = msg;
+            document.body.appendChild(el);
+            setTimeout(() => { el.style.opacity = '0'; setTimeout(() => el.remove(), 300); }, 3000);
+        }
+
+        // ---- Init ----
+        async function init() {
+            const data = await API.getJSON('/api/auth/me');
+            if (!data || !data.ok) { location.href = '/'; return; }
+            currentAdmin = data.user;
+            if (currentAdmin.role !== 'admin') {
+                document.querySelector('.admin-container').innerHTML = '<div class="empty-state">您没有管理员权限。<a href="/">返回首页</a></div>';
+                return;
+            }
+            await Promise.all([loadUsers(), loadLogs()]);
+            setupEvents();
+        }
+
+        // ---- Users ----
+        async function loadUsers() {
+            const data = await API.getJSON('/api/admin/users');
+            if (!data) return;
+            const users = data.users || [];
+            document.getElementById('userCount').textContent = `共 ${users.length} 个用户`;
+            const tbody = document.getElementById('usersTableBody');
+            if (users.length === 0) {
+                tbody.innerHTML = '<tr><td colspan="4" class="empty-state">暂无用户</td></tr>';
+                return;
+            }
+            tbody.innerHTML = users.map(u => {
+                const isSelf = u.id === currentAdmin.id;
+                const isAdmin = u.role === 'admin';
+                const nameChanged = u.username !== u.original_username;
+                const created = new Date(u.created_at * 1000).toLocaleDateString('zh-CN');
+                let actions = '';
+                if (!isSelf) {
+                    if (isAdmin) {
+                        actions += `<button class="btn btn-outline btn-sm" onclick="adminAction('demote','${u.id}','${esc(u.username)}')">降级为用户</button>`;
+                    } else {
+                        actions += `<button class="btn btn-outline btn-sm" onclick="adminAction('promote','${u.id}','${esc(u.username)}')">升级为管理员</button>`;
+                        actions += `<button class="btn btn-danger btn-sm" onclick="adminAction('delete','${u.id}','${esc(u.username)}')">删除</button>`;
+                    }
+                    actions += `<button class="btn btn-outline btn-sm" onclick="adminAction('resetpw','${u.id}','${esc(u.username)}')">重置密码</button>`;
+                } else {
+                    actions = '<span style="color:var(--text-secondary);font-size:12px;">(当前用户)</span>';
+                }
+                return `<tr>
+                    <td><div class="username-info"><span>${esc(u.username)}</span>${nameChanged ? `<span class="original-username">原始: ${esc(u.original_username)}</span>` : ''}</div></td>
+                    <td><span class="role-badge ${u.role}">${u.role === 'admin' ? '管理员' : '用户'}</span></td>
+                    <td>${created}</td>
+                    <td><div class="action-group">${actions}</div></td>
+                </tr>`;
+            }).join('');
+        }
+
+        function esc(s) {
+            const el = document.createElement('span');
+            el.textContent = s;
+            return el.innerHTML;
+        }
+
+        // ---- Admin Actions ----
+        window.adminAction = async function(action, userId, username) {
+            if (action === 'delete') {
+                if (!confirm(`确定删除用户 "${username}"？其书签数据将被清除且无法恢复。`)) return;
+                const resp = await API.delete(`/api/admin/users/${userId}`);
+                if (!resp) return;
+                const d = await resp.json();
+                if (d.ok) { showToast(`用户 ${username} 已删除`); loadUsers(); loadLogs(); }
+                else showToast(d.error || '删除失败', 'error');
+            } else if (action === 'promote') {
+                if (!confirm(`确定将 "${username}" 升级为管理员？`)) return;
+                const resp = await API.putJSON(`/api/admin/users/${userId}/role`, { role: 'admin' });
+                if (!resp) return;
+                const d = await resp.json();
+                if (d.ok) { showToast(`${username} 已升级为管理员`); loadUsers(); loadLogs(); }
+                else showToast(d.error || '操作失败', 'error');
+            } else if (action === 'demote') {
+                if (!confirm(`确定将 "${username}" 降级为普通用户？`)) return;
+                const resp = await API.putJSON(`/api/admin/users/${userId}/role`, { role: 'user' });
+                if (!resp) return;
+                const d = await resp.json();
+                if (d.ok) { showToast(`${username} 已降级为普通用户`); loadUsers(); loadLogs(); }
+                else showToast(d.error || '操作失败', 'error');
+            } else if (action === 'resetpw') {
+                showResetPasswordDialog(userId, username);
+            }
+        };
+
+        function showResetPasswordDialog(userId, username) {
+            const overlay = document.createElement('div');
+            overlay.className = 'dialog-overlay';
+            overlay.innerHTML = `
+                <div class="dialog-card">
+                    <h3>重置密码 — ${esc(username)}</h3>
+                    <div class="form-field">
+                        <label>新密码</label>
+                        <input type="password" id="resetPwInput" placeholder="输入新密码">
+                    </div>
+                    <div class="dialog-actions">
+                        <button class="btn btn-outline" id="resetPwCancel">取消</button>
+                        <button class="btn btn-primary" id="resetPwConfirm">确认重置</button>
+                    </div>
+                </div>
+            `;
+            document.body.appendChild(overlay);
+            const input = document.getElementById('resetPwInput');
+            input.focus();
+            document.getElementById('resetPwCancel').onclick = () => overlay.remove();
+            overlay.onclick = (e) => { if (e.target === overlay) overlay.remove(); };
+            document.getElementById('resetPwConfirm').onclick = async () => {
+                const pw = input.value.trim();
+                if (!pw) { showToast('密码不能为空', 'error'); return; }
+                const resp = await API.putJSON(`/api/admin/users/${userId}`, { password: pw });
+                if (!resp) return;
+                const d = await resp.json();
+                if (d.ok) { showToast(`${username} 密码已重置`); overlay.remove(); loadLogs(); }
+                else showToast(d.error || '重置失败', 'error');
+            };
+        }
+
+        // ---- Create User ----
+        async function createUser() {
+            const username = document.getElementById('newUsername').value.trim();
+            const password = document.getElementById('newPassword').value;
+            const role = document.getElementById('newRole').value;
+            if (!username || !password) { showToast('用户名和密码不能为空', 'error'); return; }
+            const resp = await API.postJSON('/api/admin/users', { username, password, role });
+            if (!resp) return;
+            const d = await resp.json();
+            if (d.ok) {
+                showToast(`用户 ${username} 已创建`);
+                document.getElementById('newUsername').value = '';
+                document.getElementById('newPassword').value = '';
+                loadUsers();
+                loadLogs();
+            } else {
+                showToast(d.error || '创建失败', 'error');
+            }
+        }
+
+        // ---- Logs ----
+        async function loadLogs() {
+            const data = await API.getJSON(`/api/admin/logs?page=${logsPage}&pageSize=${logsPageSize}`);
+            if (!data) return;
+            const logs = data.logs || [];
+            logsTotal = data.total || 0;
+            const container = document.getElementById('logsContainer');
+            if (logs.length === 0) {
+                container.innerHTML = '<div class="empty-state">暂无日志记录</div>';
+            } else {
+                container.innerHTML = logs.map(log => {
+                    const time = new Date(log.created_at * 1000).toLocaleString('zh-CN');
+                    const actionLabels = {
+                        'init_admin': '初始化管理员',
+                        'create_user': '创建用户',
+                        'delete_user': '删除用户',
+                        'role_change': '角色变更',
+                        'reset_password': '重置密码',
+                        'cleanup_logs': '清理日志',
+                        'regenerate_token': '重新生成令牌',
+                    };
+                    const actionLabel = actionLabels[log.action] || log.action;
+                    const target = log.target_username ? `→ ${esc(log.target_username)}` : '';
+                    let detail = '';
+                    try {
+                        const d = JSON.parse(log.detail || '{}');
+                        if (log.action === 'role_change') detail = `${d.old_role} → ${d.new_role}`;
+                        else if (log.action === 'cleanup_logs') detail = `删除 ${d.deleted} 条`;
+                        else if (d.role) detail = `角色: ${d.role}`;
+                    } catch(_) { detail = log.detail || ''; }
+                    return `<div class="log-entry">
+                        <span class="log-time">${time}</span>
+                        <span class="log-action">${actionLabel}</span>
+                        <span class="log-detail">${esc(log.admin_username)} ${target} ${detail} ${log.ip ? `[${log.ip}]` : ''}</span>
+                    </div>`;
+                }).join('');
+            }
+
+            // Pagination
+            const totalPages = Math.max(1, Math.ceil(logsTotal / logsPageSize));
+            const pag = document.getElementById('logsPagination');
+            pag.style.display = logsTotal > logsPageSize ? '' : 'none';
+            document.getElementById('logsPageInfo').textContent = `第 ${logsPage} / ${totalPages} 页（共 ${logsTotal} 条）`;
+            document.getElementById('logsPrevBtn').disabled = logsPage <= 1;
+            document.getElementById('logsNextBtn').disabled = logsPage >= totalPages;
+        }
+
+        // ---- Log Cleanup ----
+        function showCleanupDialog() {
+            const overlay = document.createElement('div');
+            overlay.className = 'dialog-overlay';
+            overlay.innerHTML = `
+                <div class="dialog-card">
+                    <h3>导出并清理旧日志</h3>
+                    <p style="font-size:13px;color:var(--text-secondary);margin-bottom:12px;">
+                        将导出并删除指定天数之前的日志。导出的日志将以 JSON 文件下载。
+                    </p>
+                    <div class="form-field">
+                        <label>清理多少天前的日志</label>
+                        <input type="number" id="cleanupDaysInput" min="1" value="30" style="width:120px;">
+                    </div>
+                    <div class="dialog-actions">
+                        <button class="btn btn-outline" id="cleanupCancel">取消</button>
+                        <button class="btn btn-danger" id="cleanupConfirm">导出并清理</button>
+                    </div>
+                </div>
+            `;
+            document.body.appendChild(overlay);
+            document.getElementById('cleanupDaysInput').focus();
+            document.getElementById('cleanupCancel').onclick = () => overlay.remove();
+            overlay.onclick = (e) => { if (e.target === overlay) overlay.remove(); };
+            document.getElementById('cleanupConfirm').onclick = async () => {
+                const days = parseInt(document.getElementById('cleanupDaysInput').value, 10);
+                if (!days || days < 1) { showToast('天数必须大于 0', 'error'); return; }
+                const resp = await API.postJSON('/api/admin/logs/cleanup', { beforeDays: days });
+                if (!resp) return;
+                const d = await resp.json();
+                if (d.ok) {
+                    // Download exported logs as JSON
+                    if (d.exported && d.exported.length > 0) {
+                        const blob = new Blob([JSON.stringify(d.exported, null, 2)], { type: 'application/json' });
+                        const url = URL.createObjectURL(blob);
+                        const a = document.createElement('a');
+                        a.href = url;
+                        a.download = `admin-logs-export-${new Date().toISOString().slice(0,10)}.json`;
+                        a.click();
+                        URL.revokeObjectURL(url);
+                    }
+                    showToast(`已清理 ${d.deleted} 条日志`);
+                    overlay.remove();
+                    logsPage = 1;
+                    loadLogs();
+                } else {
+                    showToast(d.error || '清理失败', 'error');
+                }
+            };
+        }
+
+        // ---- Regenerate Token ----
+        function showRegenerateTokenDialog() {
+            if (!confirm('确定要重新生成管理令牌？\n\n旧令牌将立即失效，您需要保存新令牌才能再次访问管理面板。')) return;
+            doRegenerateToken();
+        }
+
+        async function doRegenerateToken() {
+            const resp = await API.postJSON('/api/admin/token/regenerate', {});
+            if (!resp) return;
+            const d = await resp.json();
+            if (!d.ok) { showToast(d.error || '重新生成失败', 'error'); return; }
+
+            const newToken = d.token;
+            const newAdminUrl = `${location.origin}/admin?token=${encodeURIComponent(newToken)}`;
+            const overlay = document.createElement('div');
+            overlay.className = 'dialog-overlay';
+            overlay.innerHTML = `
+                <div class="dialog-card" style="width:480px;">
+                    <h3>新的管理令牌</h3>
+                    <p style="font-size:13px;color:var(--text-secondary);margin-bottom:12px;">
+                        令牌已重新生成。请立即保存新令牌，此窗口关闭后将无法再次查看。
+                    </p>
+                    <div style="background:rgba(0,0,0,0.15);border-radius:8px;padding:12px 14px;margin-bottom:12px;word-break:break-all;">
+                        <code id="newTokenValue" style="font-family:'SF Mono','Fira Code','Consolas',monospace;font-size:13px;color:var(--primary);user-select:all;">${esc(newToken)}</code>
+                    </div>
+                    <div style="display:flex;gap:8px;margin-bottom:16px;">
+                        <button class="btn btn-primary btn-sm" id="copyNewTokenBtn">复制令牌</button>
+                        <button class="btn btn-outline btn-sm" id="copyNewUrlBtn">复制新管理面板链接</button>
+                    </div>
+                    <p style="font-size:12px;color:var(--danger);margin-bottom:16px;">⚠ 旧令牌已失效。关闭此窗口后，将使用新令牌跳转到管理面板。</p>
+                    <div class="dialog-actions">
+                        <button class="btn btn-primary" id="newTokenDone">确认并跳转</button>
+                    </div>
+                </div>
+            `;
+            document.body.appendChild(overlay);
+
+            document.getElementById('copyNewTokenBtn').onclick = () => {
+                navigator.clipboard.writeText(newToken).then(() => showToast('令牌已复制')).catch(() => {
+                    const ta = document.createElement('textarea');
+                    ta.value = newToken;
+                    document.body.appendChild(ta);
+                    ta.select();
+                    document.execCommand('copy');
+                    ta.remove();
+                    showToast('令牌已复制');
+                });
+            };
+            document.getElementById('copyNewUrlBtn').onclick = () => {
+                navigator.clipboard.writeText(newAdminUrl).then(() => showToast('链接已复制')).catch(() => {
+                    const ta = document.createElement('textarea');
+                    ta.value = newAdminUrl;
+                    document.body.appendChild(ta);
+                    ta.select();
+                    document.execCommand('copy');
+                    ta.remove();
+                    showToast('链接已复制');
+                });
+            };
+            document.getElementById('newTokenDone').onclick = () => {
+                location.href = newAdminUrl;
+            };
+        }
+
+        // ---- Events ----
+        function setupEvents() {
+            document.getElementById('createUserBtn').onclick = createUser;
+            document.getElementById('cleanupLogsBtn').onclick = showCleanupDialog;
+            document.getElementById('regenerateTokenBtn').onclick = showRegenerateTokenDialog;
+            document.getElementById('logoutBtn').onclick = async () => {
+                await API.postJSON('/api/auth/logout', {});
+                location.href = '/';
+            };
+            document.getElementById('logsPrevBtn').onclick = () => {
+                if (logsPage > 1) { logsPage--; loadLogs(); }
+            };
+            document.getElementById('logsNextBtn').onclick = () => {
+                const totalPages = Math.ceil(logsTotal / logsPageSize);
+                if (logsPage < totalPages) { logsPage++; loadLogs(); }
+            };
+            // Enter key for create user
+            document.getElementById('newPassword').addEventListener('keydown', (e) => {
+                if (e.key === 'Enter') { e.preventDefault(); createUser(); }
+            });
+        }
+
+        init();
+    })();
+    </script>
+</body>
+</html>

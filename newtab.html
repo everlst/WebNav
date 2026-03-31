@@ -3,6 +3,11 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+    <!-- iOS Safari 状态栏/主题色 - 让浏览器 UI 颜色与页面融合 -->
+    <meta name="theme-color" content="#0f1115" media="(prefers-color-scheme: dark)">
+    <meta name="theme-color" content="#f8f9fa" media="(prefers-color-scheme: light)">
+    <meta name="apple-mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
     <title>新标签页</title>
     <link rel="stylesheet" href="css/style.css">
 </head>
@@ -12,15 +17,15 @@
             <div class="header-bar">
                 <button type="button" id="sidebarToggleBtn" class="sidebar-toggle-btn" aria-label="显示分类栏" aria-expanded="false" aria-controls="sidebarNav">☰ 分类</button>
                 <div class="search-bar">
-                    <div class="search-wrapper">
+                    <form id="searchForm" class="search-wrapper" action="#" role="search">
                         <select id="searchEngineSelect" class="search-engine-select">
                             <option value="google">Google</option>
                             <option value="bing">Bing</option>
                             <option value="baidu">Baidu</option>
                             <option value="yahoo">Yahoo</option>
                         </select>
-                        <input type="text" id="searchInput" placeholder="搜索..." />
-                    </div>
+                        <input type="text" id="searchInput" placeholder="搜索..." enterkeyhint="search" />
+                    </form>
                 </div>
             </div>
         </header>
@@ -251,7 +256,7 @@
                         <div id="browserStorageInfo" class="storage-info-item">
                             <h5>本地数据库</h5>
                             <p>站点通过 SQLite 持久化保存数据（分类、书签、图标、背景图），重启容器后仍可恢复。</p>
-                            <p class="path-tip">导出 JSON 时，资源地址会保留为 <code>/assets/xxx.ext</code> 或原始来源链接，避免重定向域名与动态端口导致失效。</p>
+                            <p class="path-tip">导出时，图标会一同打包到 ZIP 压缩包中，确保导入其他设备时图标可正常显示。</p>
                         </div>
                     </div>
                 </div>
@@ -273,7 +278,7 @@
                     <div class="form-group">
                         <label for="importSource">选择导入数据来源</label>
                         <select id="importSource">
-                            <option value="MyLocalNewTab">由当前扩展导出的数据</option>
+                            <option value="MyLocalNewTab">由当前应用导出的数据（ZIP / JSON）</option>
                             <option value="wetab">由 WeTab 导出的数据</option>
                             <option value="edge_bookmark">由 Edge/Chrome 导出的书签（HTML）</option>
                             <option value="safari_bookmark">由 Safari 导出的书签（HTML）</option>
@@ -289,9 +294,9 @@
                     <div class="settings-actions">
                         <button id="exportDataBtn" class="btn-secondary" type="button">导出数据</button>
                         <label for="importDataInput" class="btn-secondary import-label">导入数据</label>
-                        <input type="file" id="importDataInput" accept=".json,.data,.html,application/json,text/html" class="hidden" />
+                        <input type="file" id="importDataInput" accept=".zip,.json,.data,.html,application/zip,application/json,text/html" class="hidden" />
                     </div>
-                    <p class="tips">导出为 JSON 文件，可用于备份或导入至其他设备。导入前请选择对应的数据来源。WeTab 导出的 .data 文件可直接导入。Edge/Chrome/Safari 书签可在浏览器中导出为 HTML 文件后导入。</p>
+                    <p class="tips">导出为 ZIP 压缩包（包含配置文件和所有图标，不含背景图），可用于备份或导入至其他设备。同时兼容旧版导出的 JSON 格式文件。导入前请选择对应的数据来源。WeTab 导出的 .data 文件可直接导入。Edge/Chrome/Safari 书签可在浏览器中导出为 HTML 文件后导入。</p>
                 </div>
             </div>
             <div class="modal-footer">
@@ -324,7 +329,118 @@
         </div>
     </div>
 
-    <button type="button" id="settingsBtn" class="settings-fab" title="设置">⚙</button>
+    <button type="button" id="settingsBtn" class="settings-fab" title="设置"><svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg></button>
+    <button type="button" id="userMenuBtn" class="user-fab" title="用户"><svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg></button>
+
+    <!-- 首次设置覆盖层 -->
+    <div id="setupOverlay" class="login-overlay hidden">
+        <div class="login-card setup-card">
+            <!-- 表单视图 -->
+            <div id="setupFormView">
+                <h2>WebNav 首次设置</h2>
+                <p class="setup-subtitle">创建管理员账户以开始使用</p>
+                <form id="setupForm" autocomplete="off">
+                    <div class="form-group">
+                        <label for="setupUsername">管理员用户名</label>
+                        <input type="text" id="setupUsername" name="username" required autocomplete="off" placeholder="请输入用户名">
+                    </div>
+                    <div class="form-group">
+                        <label for="setupPassword">密码</label>
+                        <input type="password" id="setupPassword" name="password" required autocomplete="new-password" placeholder="请输入密码">
+                    </div>
+                    <div class="form-group">
+                        <label for="setupPasswordConfirm">确认密码</label>
+                        <input type="password" id="setupPasswordConfirm" name="password_confirm" required autocomplete="new-password" placeholder="请再次输入密码">
+                    </div>
+                    <p id="setupError" class="login-error hidden"></p>
+                    <button type="submit" class="btn-primary login-submit-btn" id="setupSubmitBtn">创建管理员</button>
+                </form>
+            </div>
+            <!-- Token 展示视图 -->
+            <div id="setupTokenView" class="hidden">
+                <h2>✅ 管理员账户已创建</h2>
+                <p class="setup-subtitle">以下是您的管理面板访问令牌：</p>
+                <div class="token-display">
+                    <code id="setupTokenValue"></code>
+                </div>
+                <div class="token-warning">
+                    <strong>⚠️ 请务必保存此令牌！</strong>
+                    <p>关闭此窗口后将无法再次查看。该令牌用于访问管理面板（<code>/admin?token=xxx</code>）。</p>
+                </div>
+                <button type="button" id="setupContinueBtn" class="btn-primary login-submit-btn">我已保存，继续</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- 登录覆盖层 -->
+    <div id="loginOverlay" class="login-overlay hidden">
+        <div class="login-card">
+            <h2>WebNav 登录</h2>
+            <form id="loginForm" autocomplete="on">
+                <div class="form-group">
+                    <label for="loginUsername">用户名</label>
+                    <input type="text" id="loginUsername" name="username" required autocomplete="username" placeholder="请输入用户名">
+                </div>
+                <div class="form-group">
+                    <label for="loginPassword">密码</label>
+                    <input type="password" id="loginPassword" name="password" required autocomplete="current-password" placeholder="请输入密码">
+                </div>
+                <p id="loginError" class="login-error hidden"></p>
+                <button type="submit" class="btn-primary login-submit-btn">登录</button>
+            </form>
+        </div>
+    </div>
+
+    <!-- 用户菜单弹出层 -->
+    <div id="userMenuPopup" class="user-menu-popup hidden">
+        <div class="user-menu-header">
+            <span id="userMenuName" class="user-menu-name"></span>
+            <span id="userMenuRole" class="user-menu-role"></span>
+        </div>
+        <div class="user-menu-items">
+            <button type="button" id="userProfileBtn" class="user-menu-item">修改资料</button>
+            <button type="button" id="userLogoutBtn" class="user-menu-item user-menu-danger">退出登录</button>
+        </div>
+    </div>
+
+    <!-- 模态框：用户资料 -->
+    <div id="profileModal" class="modal hidden">
+        <div class="modal-content">
+            <div class="modal-header">
+                <h3>修改资料</h3>
+            </div>
+            <div class="modal-body">
+                <form id="profileForm">
+                    <div class="form-group">
+                        <label for="profileUsername">用户名</label>
+                        <input type="text" id="profileUsername" required placeholder="新用户名">
+                    </div>
+                    <div class="form-group">
+                        <label for="profilePassword">新密码 (留空则不修改)</label>
+                        <input type="password" id="profilePassword" placeholder="输入新密码" autocomplete="new-password">
+                    </div>
+                    <div class="form-group">
+                        <label for="profilePasswordConfirm">确认新密码</label>
+                        <input type="password" id="profilePasswordConfirm" placeholder="再次输入新密码" autocomplete="new-password">
+                    </div>
+                    <div class="form-group">
+                        <label class="checkbox-label">
+                            <input type="checkbox" id="profileInvalidateSessions">
+                            修改密码后使其他设备的登录失效
+                        </label>
+                    </div>
+                    <p id="profileError" class="login-error hidden"></p>
+                    <p id="profileSuccess" class="profile-success hidden"></p>
+                </form>
+            </div>
+            <div class="modal-footer">
+                <div class="modal-actions">
+                    <button type="button" id="cancelProfileBtn" class="btn-secondary">取消</button>
+                    <button type="submit" form="profileForm" class="btn-primary">保存</button>
+                </div>
+            </div>
+        </div>
+    </div>
 
     <script src="js/chrome-adapter.js"></script>
     <script src="js/script.js"></script>

@@ -3,18 +3,24 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import hmac
+import io
 import json
 import mimetypes
 import os
 import re
+import secrets
 import sqlite3
+import sys
 import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import zipfile
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.cookies import SimpleCookie
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -25,7 +31,15 @@ DEFAULT_PORT = 19792
 DEFAULT_DATA_DIR = Path(os.environ.get("WEBNAV_DATA_DIR", "/data"))
 DEFAULT_REMOTE_ASSET_MAX_BYTES = 30 * 1024 * 1024
 DEFAULT_REMOTE_TEXT_MAX_BYTES = 1024 * 1024
-REMOTE_FETCH_TIMEOUT_SECONDS = 12
+REMOTE_FETCH_TIMEOUT_SECONDS = 15
+
+SESSION_COOKIE_NAME = "webnav_session"
+SESSION_COOKIE_MAX_AGE = 315360000  # ~10 years
+
+# Login rate-limiting
+RATE_LIMIT_MAX_FAILURES = 10
+RATE_LIMIT_WINDOW_SECONDS = 600  # 10 minutes
+RATE_LIMIT_CLEANUP_INTERVAL = 3600  # 1 hour
 
 EXT_BY_MIME = {
     "image/jpeg": "jpg",
@@ -38,6 +52,19 @@ EXT_BY_MIME = {
     "image/x-icon": "ico",
     "image/vnd.microsoft.icon": "ico",
 }
+
+DEFAULT_ICONS_DIR = WORKSPACE_ROOT / "default_icons"
+
+DEFAULT_BOOKMARKS = [
+    {"file": "google.png", "title": "Google", "url": "https://www.google.com"},
+    {"file": "bilibili.png", "title": "Bilibili", "url": "https://www.bilibili.com"},
+    {"file": "github.png", "title": "GitHub", "url": "https://github.com"},
+]
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
 
 
 def now_ts() -> int:
@@ -104,6 +131,73 @@ def resolve_asset_ext(
     return normalize_ext(guessed)
 
 
+def make_password_hash(password: str) -> str:
+    salt = secrets.token_hex(16)
+    h = hashlib.pbkdf2_hmac("sha256", password.encode(), salt.encode(), 260000)
+    return f"{salt}${h.hex()}"
+
+
+def check_password_hash(stored: str, password: str) -> bool:
+    if "$" not in stored:
+        return False
+    salt, expected = stored.split("$", 1)
+    h = hashlib.pbkdf2_hmac("sha256", password.encode(), salt.encode(), 260000)
+    return hmac.compare_digest(h.hex(), expected)
+
+
+class LoginRateLimiter:
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._failures: dict[str, list[float]] = {}
+
+    def record_failure(self, ip: str) -> None:
+        with self._lock:
+            self._failures.setdefault(ip, []).append(time.time())
+
+    def is_blocked(self, ip: str) -> bool:
+        with self._lock:
+            timestamps = self._failures.get(ip)
+            if not timestamps:
+                return False
+            cutoff = time.time() - RATE_LIMIT_WINDOW_SECONDS
+            recent = [t for t in timestamps if t > cutoff]
+            self._failures[ip] = recent
+            return len(recent) >= RATE_LIMIT_MAX_FAILURES
+
+    def clear(self, ip: str) -> None:
+        with self._lock:
+            self._failures.pop(ip, None)
+
+    def cleanup_all(self) -> None:
+        cutoff = time.time() - RATE_LIMIT_WINDOW_SECONDS
+        with self._lock:
+            to_delete = [
+                ip
+                for ip, timestamps in self._failures.items()
+                if all(t <= cutoff for t in timestamps)
+            ]
+            for ip in to_delete:
+                del self._failures[ip]
+
+
+def _start_rate_limiter_cleanup(limiter: LoginRateLimiter) -> None:
+    def _loop() -> None:
+        while True:
+            time.sleep(RATE_LIMIT_CLEANUP_INTERVAL)
+            try:
+                limiter.cleanup_all()
+            except Exception:
+                pass
+
+    t = threading.Thread(target=_loop, daemon=True)
+    t.start()
+
+
+# ---------------------------------------------------------------------------
+# Database
+# ---------------------------------------------------------------------------
+
+
 class Database:
     def __init__(self, db_path: Path) -> None:
         self.db_path = db_path
@@ -118,13 +212,52 @@ class Database:
             self.conn.executescript(
                 """
                 PRAGMA journal_mode = WAL;
+
+                CREATE TABLE IF NOT EXISTS users (
+                    id TEXT PRIMARY KEY,
+                    username TEXT NOT NULL UNIQUE,
+                    original_username TEXT NOT NULL,
+                    password_hash TEXT NOT NULL,
+                    role TEXT NOT NULL DEFAULT 'user',
+                    created_at INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS sessions (
+                    token TEXT PRIMARY KEY,
+                    user_id TEXT NOT NULL,
+                    created_at INTEGER NOT NULL,
+                    FOREIGN KEY (user_id) REFERENCES users(id)
+                );
+                CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);
+
+                CREATE TABLE IF NOT EXISTS admin_logs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    admin_id TEXT NOT NULL,
+                    admin_username TEXT NOT NULL,
+                    action TEXT NOT NULL,
+                    target_id TEXT NOT NULL DEFAULT '',
+                    target_username TEXT NOT NULL DEFAULT '',
+                    detail TEXT NOT NULL DEFAULT '',
+                    ip TEXT NOT NULL DEFAULT '',
+                    created_at INTEGER NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_admin_logs_created ON admin_logs(created_at DESC);
+
+                CREATE TABLE IF NOT EXISTS settings (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                );
+
                 CREATE TABLE IF NOT EXISTS storage (
+                    user_id TEXT NOT NULL,
                     area TEXT NOT NULL,
                     key TEXT NOT NULL,
                     value TEXT NOT NULL,
                     updated_at INTEGER NOT NULL,
-                    PRIMARY KEY (area, key)
+                    PRIMARY KEY (user_id, area, key)
                 );
+
                 CREATE TABLE IF NOT EXISTS assets (
                     id TEXT PRIMARY KEY,
                     ext TEXT NOT NULL,
@@ -137,26 +270,363 @@ class Database:
                 CREATE INDEX IF NOT EXISTS idx_assets_created_at ON assets(created_at DESC);
                 """
             )
+            # Migrate old storage table (no user_id column) to new schema
+            self._migrate_storage_table()
             self.conn.commit()
+
+    def _migrate_storage_table(self) -> None:
+        """Add user_id column if missing (upgrade from single-user schema)."""
+        cursor = self.conn.execute("PRAGMA table_info(storage)")
+        columns = {row["name"] for row in cursor.fetchall()}
+        if "user_id" not in columns:
+            # Old schema had (area, key) as PK without user_id
+            self.conn.execute("ALTER TABLE storage RENAME TO _storage_old")
+            self.conn.execute(
+                """
+                CREATE TABLE storage (
+                    user_id TEXT NOT NULL,
+                    area TEXT NOT NULL,
+                    key TEXT NOT NULL,
+                    value TEXT NOT NULL,
+                    updated_at INTEGER NOT NULL,
+                    PRIMARY KEY (user_id, area, key)
+                )
+                """
+            )
+            # Data will be migrated in _finish_storage_migration once admin_id is known
+
+    def _finish_storage_migration(self, admin_id: str) -> None:
+        """Move rows from _storage_old to storage with user_id = admin_id."""
+        with self.lock:
+            try:
+                self.conn.execute(
+                    """
+                    INSERT OR IGNORE INTO storage (user_id, area, key, value, updated_at)
+                    SELECT ?, area, key, value, updated_at FROM _storage_old
+                    """,
+                    (admin_id,),
+                )
+                self.conn.execute("DROP TABLE IF EXISTS _storage_old")
+                self.conn.commit()
+            except sqlite3.OperationalError:
+                pass  # _storage_old doesn't exist, nothing to migrate
 
     def close(self) -> None:
         with self.lock:
             self.conn.close()
 
-    def get_storage(self, area: str, keys: list[str] | None) -> dict[str, Any]:
+    # ---- settings --------------------------------------------------------
+
+    def get_setting(self, key: str) -> str | None:
+        with self.lock:
+            row = self.conn.execute(
+                "SELECT value FROM settings WHERE key = ?", (key,)
+            ).fetchone()
+        return row["value"] if row else None
+
+    def set_setting(self, key: str, value: str) -> None:
+        with self.lock:
+            self.conn.execute(
+                "INSERT INTO settings (key, value) VALUES (?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (key, value),
+            )
+            self.conn.commit()
+
+    def generate_admin_token(self) -> str:
+        token = secrets.token_urlsafe(32)
+        self.set_setting("admin_token", token)
+        return token
+
+    def verify_admin_token(self, token: str | None) -> bool:
+        if not token:
+            return False
+        stored = self.get_setting("admin_token")
+        if not stored:
+            return False
+        return hmac.compare_digest(stored, token)
+
+    # ---- user management -------------------------------------------------
+
+    def count_users(self) -> int:
+        with self.lock:
+            row = self.conn.execute("SELECT COUNT(*) AS cnt FROM users").fetchone()
+            return row["cnt"] if row else 0
+
+    def count_admins(self) -> int:
+        with self.lock:
+            row = self.conn.execute(
+                "SELECT COUNT(*) AS cnt FROM users WHERE role = 'admin'"
+            ).fetchone()
+            return row["cnt"] if row else 0
+
+    def create_user(
+        self, username: str, password: str, role: str = "user"
+    ) -> dict[str, Any]:
+        user_id = uuid4().hex
+        ts = now_ts()
+        pw_hash = make_password_hash(password)
+        with self.lock:
+            self.conn.execute(
+                """
+                INSERT INTO users (id, username, original_username, password_hash, role, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (user_id, username, username, pw_hash, role, ts, ts),
+            )
+            self.conn.commit()
+        return {
+            "id": user_id,
+            "username": username,
+            "original_username": username,
+            "role": role,
+            "created_at": ts,
+            "updated_at": ts,
+        }
+
+    def get_user_by_username(self, username: str) -> dict[str, Any] | None:
+        with self.lock:
+            row = self.conn.execute(
+                "SELECT id, username, original_username, password_hash, role, created_at, updated_at "
+                "FROM users WHERE username = ?",
+                (username,),
+            ).fetchone()
+        return dict(row) if row else None
+
+    def get_user_by_id(self, user_id: str) -> dict[str, Any] | None:
+        with self.lock:
+            row = self.conn.execute(
+                "SELECT id, username, original_username, password_hash, role, created_at, updated_at "
+                "FROM users WHERE id = ?",
+                (user_id,),
+            ).fetchone()
+        return dict(row) if row else None
+
+    def list_users(self) -> list[dict[str, Any]]:
+        with self.lock:
+            rows = self.conn.execute(
+                "SELECT id, username, original_username, role, created_at, updated_at "
+                "FROM users ORDER BY created_at"
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def update_user_profile(
+        self, user_id: str, username: str | None = None, password: str | None = None
+    ) -> bool:
+        ts = now_ts()
+        with self.lock:
+            user = self.conn.execute(
+                "SELECT id FROM users WHERE id = ?", (user_id,)
+            ).fetchone()
+            if not user:
+                return False
+            if username is not None:
+                self.conn.execute(
+                    "UPDATE users SET username = ?, updated_at = ? WHERE id = ?",
+                    (username, ts, user_id),
+                )
+            if password is not None:
+                pw_hash = make_password_hash(password)
+                self.conn.execute(
+                    "UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?",
+                    (pw_hash, ts, user_id),
+                )
+            self.conn.commit()
+        return True
+
+    def update_user_role(self, user_id: str, new_role: str) -> bool:
+        ts = now_ts()
+        with self.lock:
+            self.conn.execute(
+                "UPDATE users SET role = ?, updated_at = ? WHERE id = ?",
+                (new_role, ts, user_id),
+            )
+            self.conn.commit()
+        return True
+
+    def delete_user(self, user_id: str) -> bool:
+        with self.lock:
+            self.conn.execute("DELETE FROM storage WHERE user_id = ?", (user_id,))
+            self.conn.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,))
+            cursor = self.conn.execute("DELETE FROM users WHERE id = ?", (user_id,))
+            self.conn.commit()
+            return cursor.rowcount > 0
+
+    # ---- session management ----------------------------------------------
+
+    def create_session(self, user_id: str) -> str:
+        token = secrets.token_urlsafe(48)
+        ts = now_ts()
+        with self.lock:
+            self.conn.execute(
+                "INSERT INTO sessions (token, user_id, created_at) VALUES (?, ?, ?)",
+                (token, user_id, ts),
+            )
+            self.conn.commit()
+        return token
+
+    def get_session_user(self, token: str) -> dict[str, Any] | None:
+        with self.lock:
+            row = self.conn.execute(
+                """
+                SELECT u.id, u.username, u.original_username, u.role, u.created_at, u.updated_at
+                FROM sessions s JOIN users u ON s.user_id = u.id
+                WHERE s.token = ?
+                """,
+                (token,),
+            ).fetchone()
+        return dict(row) if row else None
+
+    def delete_session(self, token: str) -> None:
+        with self.lock:
+            self.conn.execute("DELETE FROM sessions WHERE token = ?", (token,))
+            self.conn.commit()
+
+    def delete_other_sessions(self, user_id: str, keep_token: str) -> None:
+        with self.lock:
+            self.conn.execute(
+                "DELETE FROM sessions WHERE user_id = ? AND token != ?",
+                (user_id, keep_token),
+            )
+            self.conn.commit()
+
+    # ---- admin log -------------------------------------------------------
+
+    def add_admin_log(
+        self,
+        admin_id: str,
+        admin_username: str,
+        action: str,
+        target_id: str = "",
+        target_username: str = "",
+        detail: str = "",
+        ip: str = "",
+    ) -> None:
+        ts = now_ts()
+        with self.lock:
+            self.conn.execute(
+                """
+                INSERT INTO admin_logs (admin_id, admin_username, action, target_id, target_username, detail, ip, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    admin_id,
+                    admin_username,
+                    action,
+                    target_id,
+                    target_username,
+                    detail,
+                    ip,
+                    ts,
+                ),
+            )
+            self.conn.commit()
+
+    def get_admin_logs(
+        self, page: int = 1, page_size: int = 30
+    ) -> tuple[list[dict], int]:
+        with self.lock:
+            total_row = self.conn.execute(
+                "SELECT COUNT(*) AS cnt FROM admin_logs"
+            ).fetchone()
+            total = total_row["cnt"] if total_row else 0
+            offset = (page - 1) * page_size
+            rows = self.conn.execute(
+                "SELECT * FROM admin_logs ORDER BY created_at DESC LIMIT ? OFFSET ?",
+                (page_size, offset),
+            ).fetchall()
+        return [dict(r) for r in rows], total
+
+    def cleanup_admin_logs(self, before_days: int) -> tuple[list[dict], int]:
+        cutoff = now_ts() - before_days * 86400
+        with self.lock:
+            rows = self.conn.execute(
+                "SELECT * FROM admin_logs WHERE created_at < ? ORDER BY created_at",
+                (cutoff,),
+            ).fetchall()
+            exported = [dict(r) for r in rows]
+            cursor = self.conn.execute(
+                "DELETE FROM admin_logs WHERE created_at < ?", (cutoff,)
+            )
+            deleted = cursor.rowcount
+            self.conn.commit()
+        return exported, deleted
+
+    # ---- default data seeding --------------------------------------------
+
+    def seed_default_icons(self) -> None:
+        """Import default bookmark icons from default_icons/ directory."""
+        if not DEFAULT_ICONS_DIR.is_dir():
+            return
+        for entry in DEFAULT_ICONS_DIR.iterdir():
+            if not entry.is_file():
+                continue
+            try:
+                content = entry.read_bytes()
+                mime_guess, _ = mimetypes.guess_type(entry.name)
+                mime = mime_guess or "application/octet-stream"
+                ext = normalize_ext(entry.suffix)
+                self.store_asset(
+                    content, mime, ext, source_url=f"default_icons/{entry.name}"
+                )
+            except Exception:
+                pass
+
+    def seed_user_default_data(self, user_id: str) -> None:
+        """If the user has no stored data yet, insert default bookmarks."""
+        existing = self.get_storage(user_id, "local", ["MyLocalNewTabData"])
+        if existing:
+            return  # user already has data
+
+        bookmarks = []
+        for bm in DEFAULT_BOOKMARKS:
+            icon_file = DEFAULT_ICONS_DIR / bm["file"]
+            icon_path = ""
+            if icon_file.is_file():
+                try:
+                    content = icon_file.read_bytes()
+                    mime_guess, _ = mimetypes.guess_type(bm["file"])
+                    mime = mime_guess or "application/octet-stream"
+                    ext = normalize_ext(icon_file.suffix)
+                    record = self.store_asset(content, mime, ext)
+                    icon_path = f"/assets/{record['id']}.{record['ext']}"
+                except Exception:
+                    pass
+            bookmarks.append(
+                {
+                    "id": f"bm_{uuid4().hex[:12]}",
+                    "title": bm["title"],
+                    "url": bm["url"],
+                    "iconType": "custom" if icon_path else "favicon",
+                    "icon": icon_path if icon_path else f"{bm['url']}/favicon.ico",
+                }
+            )
+
+        default_cat_id = f"cat_{uuid4().hex[:12]}"
+        default_data = {
+            "activeCategory": default_cat_id,
+            "categories": [
+                {"id": default_cat_id, "name": "常用", "bookmarks": bookmarks}
+            ],
+        }
+        self.set_storage(user_id, "local", {"MyLocalNewTabData": default_data})
+
+    def get_storage(
+        self, user_id: str, area: str, keys: list[str] | None
+    ) -> dict[str, Any]:
         with self.lock:
             if keys is None:
                 rows = self.conn.execute(
-                    "SELECT key, value FROM storage WHERE area = ?",
-                    (area,),
+                    "SELECT key, value FROM storage WHERE user_id = ? AND area = ?",
+                    (user_id, area),
                 ).fetchall()
             elif not keys:
                 return {}
             else:
                 placeholders = ",".join("?" for _ in keys)
                 rows = self.conn.execute(
-                    f"SELECT key, value FROM storage WHERE area = ? AND key IN ({placeholders})",
-                    [area, *keys],
+                    f"SELECT key, value FROM storage WHERE user_id = ? AND area = ? AND key IN ({placeholders})",
+                    [user_id, area, *keys],
                 ).fetchall()
 
         result: dict[str, Any] = {}
@@ -167,31 +637,31 @@ class Database:
                 result[row["key"]] = None
         return result
 
-    def set_storage(self, area: str, items: dict[str, Any]) -> None:
+    def set_storage(self, user_id: str, area: str, items: dict[str, Any]) -> None:
         ts = now_ts()
         with self.lock:
             for key, value in items.items():
                 payload = json.dumps(value, ensure_ascii=False)
                 self.conn.execute(
                     """
-                    INSERT INTO storage(area, key, value, updated_at)
-                    VALUES (?, ?, ?, ?)
-                    ON CONFLICT(area, key) DO UPDATE SET
+                    INSERT INTO storage(user_id, area, key, value, updated_at)
+                    VALUES (?, ?, ?, ?, ?)
+                    ON CONFLICT(user_id, area, key) DO UPDATE SET
                         value = excluded.value,
                         updated_at = excluded.updated_at
                     """,
-                    (area, key, payload, ts),
+                    (user_id, area, key, payload, ts),
                 )
             self.conn.commit()
 
-    def remove_storage(self, area: str, keys: list[str]) -> None:
+    def remove_storage(self, user_id: str, area: str, keys: list[str]) -> None:
         if not keys:
             return
         placeholders = ",".join("?" for _ in keys)
         with self.lock:
             self.conn.execute(
-                f"DELETE FROM storage WHERE area = ? AND key IN ({placeholders})",
-                [area, *keys],
+                f"DELETE FROM storage WHERE user_id = ? AND area = ? AND key IN ({placeholders})",
+                [user_id, area, *keys],
             )
             self.conn.commit()
 
@@ -227,6 +697,49 @@ class Database:
             self.conn.commit()
             return {"id": asset_id, "ext": ext, "mime": mime, "sha256": digest}
 
+    def import_asset(
+        self,
+        asset_id: str,
+        content: bytes,
+        mime: str,
+        ext: str,
+    ) -> bool:
+        """Import an asset preserving its original ID.
+
+        Uses INSERT OR REPLACE on the primary key.  If a *different* row with
+        the same sha256 already exists (UNIQUE constraint), that old row is
+        deleted first so the imported ID wins — this keeps data.json
+        references intact.
+
+        Returns True if a row was actually written, False if skipped (same id
+        and same content already present).
+        """
+        digest = hashlib.sha256(content).hexdigest()
+        with self.lock:
+            # Fast path: exact same id + content already present
+            existing_by_id = self.conn.execute(
+                "SELECT sha256 FROM assets WHERE id = ?", (asset_id,)
+            ).fetchone()
+            if existing_by_id and existing_by_id["sha256"] == digest:
+                return False  # identical, skip
+
+            # Remove any OTHER row that owns the same sha256 to avoid
+            # UNIQUE-constraint violation on insert.
+            self.conn.execute(
+                "DELETE FROM assets WHERE sha256 = ? AND id != ?",
+                (digest, asset_id),
+            )
+
+            self.conn.execute(
+                """
+                INSERT OR REPLACE INTO assets(id, ext, mime, content, sha256, source_url, created_at)
+                VALUES (?, ?, ?, ?, ?, '', ?)
+                """,
+                (asset_id, ext, mime, content, digest, now_ts()),
+            )
+            self.conn.commit()
+            return True
+
     def get_asset(self, asset_id: str) -> sqlite3.Row | None:
         with self.lock:
             return self.conn.execute(
@@ -234,11 +747,11 @@ class Database:
                 (asset_id,),
             ).fetchone()
 
-    def cleanup_unused_assets(self, active_ids: list[str], grace_days: int = 7) -> int:
+    def cleanup_unused_assets(self, active_ids: list[str], grace_days: int = 30) -> int:
         """Delete assets not in active_ids and older than grace_days."""
         if not active_ids:
             # If no active IDs provided, only clean very old orphans
-            grace_days = max(grace_days, 30)
+            grace_days = max(grace_days, 90)
         cutoff = now_ts() - grace_days * 86400
         with self.lock:
             if active_ids:
@@ -392,6 +905,7 @@ def fetch_remote_text(url: str, max_bytes: int) -> tuple[str, str, str]:
 class WebNavHandler(BaseHTTPRequestHandler):
     db: Database
     static_root: Path
+    rate_limiter: LoginRateLimiter
 
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A003
         super().log_message(format, *args)
@@ -417,7 +931,9 @@ class WebNavHandler(BaseHTTPRequestHandler):
     def _add_cors_headers(self) -> None:
         origin = self.headers.get("Origin", "*")
         self.send_header("Access-Control-Allow-Origin", origin)
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.send_header(
+            "Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS"
+        )
         self.send_header("Access-Control-Allow-Headers", "Content-Type")
         self.send_header("Access-Control-Max-Age", "86400")
 
@@ -432,18 +948,39 @@ class WebNavHandler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:  # noqa: N802
         parsed = urllib.parse.urlparse(self.path)
+
         if parsed.path == "/api/health":
             self._send_json(HTTPStatus.OK, {"ok": True, "ts": now_ts()})
             return
-
+        if parsed.path == "/api/setup/status":
+            self._handle_setup_status()
+            return
+        if parsed.path == "/api/auth/me":
+            self._handle_auth_me()
+            return
+        if parsed.path.startswith("/api/admin/"):
+            self._route_admin_get(parsed)
+            return
         if parsed.path.startswith("/assets/"):
             self._handle_get_asset(parsed.path)
             return
-
-        self._handle_static(parsed.path)
+        self._handle_static(parsed.path, parsed)
 
     def do_POST(self) -> None:  # noqa: N802
         parsed = urllib.parse.urlparse(self.path)
+
+        if parsed.path == "/api/setup/init":
+            self._handle_setup_init()
+            return
+        if parsed.path == "/api/auth/login":
+            self._handle_auth_login()
+            return
+        if parsed.path == "/api/auth/logout":
+            self._handle_auth_logout()
+            return
+        if parsed.path == "/api/auth/profile":
+            self._handle_auth_profile()
+            return
         if parsed.path == "/api/storage/get":
             self._handle_storage_get()
             return
@@ -465,7 +1002,29 @@ class WebNavHandler(BaseHTTPRequestHandler):
         if parsed.path == "/api/fetch/text":
             self._handle_text_fetch()
             return
+        if parsed.path == "/api/export":
+            self._handle_export()
+            return
+        if parsed.path == "/api/import":
+            self._handle_import()
+            return
+        if parsed.path.startswith("/api/admin/"):
+            self._route_admin_post(parsed)
+            return
+        self._send_error_json(HTTPStatus.NOT_FOUND, "接口不存在")
 
+    def do_PUT(self) -> None:  # noqa: N802
+        parsed = urllib.parse.urlparse(self.path)
+        if parsed.path.startswith("/api/admin/"):
+            self._route_admin_put(parsed)
+            return
+        self._send_error_json(HTTPStatus.NOT_FOUND, "接口不存在")
+
+    def do_DELETE(self) -> None:  # noqa: N802
+        parsed = urllib.parse.urlparse(self.path)
+        if parsed.path.startswith("/api/admin/"):
+            self._route_admin_delete(parsed)
+            return
         self._send_error_json(HTTPStatus.NOT_FOUND, "接口不存在")
 
     def _read_body(self) -> bytes:
@@ -513,7 +1072,428 @@ class WebNavHandler(BaseHTTPRequestHandler):
         )
         return f"{proto}://{host}{path}"
 
+    def _get_client_ip(self) -> str:
+        forwarded = self.headers.get("X-Forwarded-For", "")
+        if forwarded:
+            return forwarded.split(",")[0].strip()
+        return self.client_address[0] if self.client_address else ""
+
+    def _get_session_token(self) -> str | None:
+        cookie_header = self.headers.get("Cookie", "")
+        if not cookie_header:
+            return None
+        cookies = SimpleCookie()
+        try:
+            cookies.load(cookie_header)
+        except Exception:
+            return None
+        morsel = cookies.get(SESSION_COOKIE_NAME)
+        return morsel.value if morsel else None
+
+    def _get_current_user(self) -> dict[str, Any] | None:
+        token = self._get_session_token()
+        if not token:
+            return None
+        return self.db.get_session_user(token)
+
+    def _require_auth(self) -> dict[str, Any] | None:
+        user = self._get_current_user()
+        if not user:
+            self._send_error_json(HTTPStatus.UNAUTHORIZED, "请先登录")
+            return None
+        return user
+
+    def _require_admin(self) -> dict[str, Any] | None:
+        user = self._require_auth()
+        if user is None:
+            return None
+        if user.get("role") != "admin":
+            self._send_error_json(HTTPStatus.FORBIDDEN, "需要管理员权限")
+            return None
+        return user
+
+    def _require_admin_token(self, parsed: urllib.parse.ParseResult) -> bool:
+        qs = urllib.parse.parse_qs(parsed.query or "")
+        token = (qs.get("token") or [None])[0]
+        if not self.db.verify_admin_token(token):
+            self._send_error_json(HTTPStatus.FORBIDDEN, "无效的管理员令牌")
+            return False
+        return True
+
+    def _set_session_cookie(self, token: str) -> None:
+        self.send_header(
+            "Set-Cookie",
+            f"{SESSION_COOKIE_NAME}={token}; Path=/; Max-Age={SESSION_COOKIE_MAX_AGE}; HttpOnly; SameSite=Lax",
+        )
+
+    def _clear_session_cookie(self) -> None:
+        self.send_header(
+            "Set-Cookie",
+            f"{SESSION_COOKIE_NAME}=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax",
+        )
+
+    # ---- setup endpoints -------------------------------------------------
+
+    def _handle_setup_status(self) -> None:
+        self._send_json(
+            HTTPStatus.OK,
+            {
+                "ok": True,
+                "needsSetup": self.db.count_users() == 0,
+            },
+        )
+
+    def _handle_setup_init(self) -> None:
+        ip = self._get_client_ip()
+        if self.rate_limiter.is_blocked(ip):
+            self._send_error_json(
+                HTTPStatus.TOO_MANY_REQUESTS, "请求过于频繁，请稍后再试"
+            )
+            return
+        try:
+            payload = self._read_json()
+            username = (payload.get("username") or "").strip()
+            password = payload.get("password") or ""
+            if not username:
+                raise ValueError("用户名不能为空")
+            if not password:
+                raise ValueError("密码不能为空")
+
+            # Concurrent safety: lock and re-check
+            with self.db.lock:
+                if (
+                    self.db.conn.execute(
+                        "SELECT COUNT(*) AS cnt FROM users"
+                    ).fetchone()["cnt"]
+                    > 0
+                ):
+                    self._send_error_json(
+                        HTTPStatus.FORBIDDEN, "系统已初始化，无法重复设置"
+                    )
+                    return
+
+                # Create admin inside the lock
+                user_id = uuid4().hex
+                ts = now_ts()
+                pw_hash = make_password_hash(password)
+                self.db.conn.execute(
+                    "INSERT INTO users (id, username, original_username, password_hash, role, created_at, updated_at) "
+                    "VALUES (?, ?, ?, ?, 'admin', ?, ?)",
+                    (user_id, username, username, pw_hash, ts, ts),
+                )
+                self.db.conn.commit()
+
+            admin_user = {
+                "id": user_id,
+                "username": username,
+                "original_username": username,
+                "role": "admin",
+                "created_at": ts,
+                "updated_at": ts,
+            }
+            admin_token = self.db.generate_admin_token()
+
+            # Seed default data for this new admin
+            self.db._finish_storage_migration(user_id)
+            print("Seeding default icons...")
+            self.db.seed_default_icons()
+            self.db.seed_user_default_data(user_id)
+
+            # Log
+            self.db.add_admin_log(
+                admin_id=user_id,
+                admin_username=username,
+                action="init_admin",
+                target_id=user_id,
+                target_username=username,
+                detail=json.dumps({"method": "web_setup"}),
+                ip=ip,
+            )
+
+            # Auto-login
+            session_token = self.db.create_session(user_id)
+            safe_user = {k: v for k, v in admin_user.items() if k != "password_hash"}
+            data = json.dumps(
+                {"ok": True, "token": admin_token, "user": safe_user},
+                ensure_ascii=False,
+            ).encode("utf-8")
+            try:
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(data)))
+                self._set_session_cookie(session_token)
+                self._add_cors_headers()
+                self.end_headers()
+                self.wfile.write(data)
+            except (BrokenPipeError, ConnectionError, OSError):
+                pass
+            self.rate_limiter.clear(ip)
+            print(f"\n{'=' * 50}")
+            print("  WebNav 管理员账户已通过 Web 界面创建")
+            print(f"  用户名: {username}")
+            print(f"  管理面板令牌: {admin_token}")
+            print(f"{'=' * 50}\n")
+        except ValueError as error:
+            self.rate_limiter.record_failure(ip)
+            self._send_error_json(HTTPStatus.BAD_REQUEST, str(error))
+        except Exception as error:
+            self.rate_limiter.record_failure(ip)
+            self._send_error_json(
+                HTTPStatus.INTERNAL_SERVER_ERROR, f"初始化失败: {error}"
+            )
+
+    # ---- auth endpoints --------------------------------------------------
+
+    def _handle_auth_login(self) -> None:
+        ip = self._get_client_ip()
+        if self.rate_limiter.is_blocked(ip):
+            self._send_error_json(
+                HTTPStatus.TOO_MANY_REQUESTS, "登录尝试过于频繁，请 10 分钟后再试"
+            )
+            return
+        try:
+            payload = self._read_json()
+            username = (payload.get("username") or "").strip()
+            password = payload.get("password") or ""
+            if not username or not password:
+                raise ValueError("用户名和密码不能为空")
+
+            user = self.db.get_user_by_username(username)
+            if not user or not check_password_hash(user["password_hash"], password):
+                self.rate_limiter.record_failure(ip)
+                self._send_error_json(HTTPStatus.UNAUTHORIZED, "用户名或密码错误")
+                return
+
+            self.rate_limiter.clear(ip)
+            session_token = self.db.create_session(user["id"])
+            safe_user = {k: v for k, v in user.items() if k != "password_hash"}
+            data = json.dumps(
+                {"ok": True, "user": safe_user}, ensure_ascii=False
+            ).encode("utf-8")
+            try:
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(data)))
+                self._set_session_cookie(session_token)
+                self._add_cors_headers()
+                self.end_headers()
+                self.wfile.write(data)
+            except (BrokenPipeError, ConnectionError, OSError):
+                pass
+        except ValueError as error:
+            self._send_error_json(HTTPStatus.BAD_REQUEST, str(error))
+
+    def _handle_auth_logout(self) -> None:
+        token = self._get_session_token()
+        if token:
+            self.db.delete_session(token)
+        data = json.dumps({"ok": True}, ensure_ascii=False).encode("utf-8")
+        try:
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(data)))
+            self._clear_session_cookie()
+            self._add_cors_headers()
+            self.end_headers()
+            self.wfile.write(data)
+        except (BrokenPipeError, ConnectionError, OSError):
+            pass
+
+    def _handle_auth_me(self) -> None:
+        user = self._get_current_user()
+        if not user:
+            self._send_error_json(HTTPStatus.UNAUTHORIZED, "未登录")
+            return
+        safe_user = {k: v for k, v in user.items() if k != "password_hash"}
+        self._send_json(HTTPStatus.OK, {"ok": True, "user": safe_user})
+
+    def _handle_auth_profile(self) -> None:
+        user = self._require_auth()
+        if not user:
+            return
+        try:
+            payload = self._read_json()
+            new_username = (payload.get("username") or "").strip()
+            new_password = payload.get("password") or ""
+            invalidate_others = payload.get("invalidateOtherSessions", False)
+
+            if new_username and new_username != user["username"]:
+                existing = self.db.get_user_by_username(new_username)
+                if existing and existing["id"] != user["id"]:
+                    raise ValueError("用户名已被占用")
+                self.db.update_user_profile(user["id"], username=new_username)
+
+            if new_password:
+                self.db.update_user_profile(user["id"], password=new_password)
+                if invalidate_others:
+                    session_token = self._get_session_token()
+                    if session_token:
+                        self.db.delete_other_sessions(user["id"], session_token)
+
+            updated = self.db.get_user_by_id(user["id"])
+            safe = (
+                {k: v for k, v in updated.items() if k != "password_hash"}
+                if updated
+                else user
+            )
+            self._send_json(HTTPStatus.OK, {"ok": True, "user": safe})
+        except ValueError as error:
+            self._send_error_json(HTTPStatus.BAD_REQUEST, str(error))
+
+    # ---- export / import -------------------------------------------------
+
+    def _handle_export(self) -> None:
+        user = self._require_auth()
+        if not user:
+            return
+        try:
+            all_data = self.db.get_storage(user["id"], "local", None)
+            buf = io.BytesIO()
+            with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+                zf.writestr(
+                    "data.json", json.dumps(all_data, ensure_ascii=False, indent=2)
+                )
+                # Include referenced assets
+                asset_pattern = re.compile(r"/assets/([0-9a-f]{32})", re.IGNORECASE)
+                referenced_ids: set[str] = set()
+                for v in all_data.values():
+                    text = (
+                        json.dumps(v, ensure_ascii=False)
+                        if not isinstance(v, str)
+                        else v
+                    )
+                    for m in asset_pattern.finditer(text):
+                        referenced_ids.add(m.group(1))
+                for aid in referenced_ids:
+                    row = self.db.get_asset(aid)
+                    if row:
+                        zf.writestr(f"assets/{aid}.{row['ext']}", row["content"])
+            export_bytes = buf.getvalue()
+            try:
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", "application/zip")
+                self.send_header("Content-Length", str(len(export_bytes)))
+                self.send_header(
+                    "Content-Disposition", "attachment; filename=webnav-export.zip"
+                )
+                self._add_cors_headers()
+                self.end_headers()
+                self.wfile.write(export_bytes)
+            except (BrokenPipeError, ConnectionError, OSError):
+                pass
+        except Exception as error:
+            self._send_error_json(
+                HTTPStatus.INTERNAL_SERVER_ERROR, f"导出失败: {error}"
+            )
+
+    def _handle_import(self) -> None:
+        user = self._require_auth()
+        if not user:
+            return
+        try:
+            body = self._read_body()
+            if not body:
+                raise ValueError("请求体为空")
+
+            content_type = self.headers.get("Content-Type", "")
+            is_json = "application/json" in content_type
+
+            if is_json:
+                # ---- JSON format import (legacy or manually extracted data.json) ----
+                raw = json.loads(body.decode("utf-8"))
+                if not isinstance(raw, dict):
+                    raise ValueError("JSON 数据必须是对象")
+                storage_items = self._normalize_import_json(raw)
+                self.db.set_storage(user["id"], "local", storage_items)
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "ok": True,
+                        "stats": {"iconsImported": 0, "format": "json"},
+                    },
+                )
+            else:
+                # ---- ZIP format import (default) ----
+                buf = io.BytesIO(body)
+                icons_imported = 0
+                with zipfile.ZipFile(buf, "r") as zf:
+                    # Import assets first — preserve original asset IDs
+                    for name in zf.namelist():
+                        if name.startswith("assets/") and not name.endswith("/"):
+                            content = zf.read(name)
+                            basename = name.rsplit("/", 1)[-1]
+                            asset_id_match = re.fullmatch(
+                                r"([0-9a-f]{32})\.([a-z0-9]{1,8})", basename
+                            )
+                            if asset_id_match:
+                                asset_id = asset_id_match.group(1)
+                                ext = asset_id_match.group(2)
+                                mime_guess, _ = mimetypes.guess_type(f"file.{ext}")
+                                mime = mime_guess or "application/octet-stream"
+                                if self.db.import_asset(asset_id, content, mime, ext):
+                                    icons_imported += 1
+                    # Import data
+                    if "data.json" in zf.namelist():
+                        raw = json.loads(zf.read("data.json").decode("utf-8"))
+                        if isinstance(raw, dict):
+                            self.db.set_storage(user["id"], "local", raw)
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "ok": True,
+                        "stats": {"iconsImported": icons_imported},
+                    },
+                )
+        except (zipfile.BadZipFile, json.JSONDecodeError) as error:
+            self._send_error_json(HTTPStatus.BAD_REQUEST, f"无效的导入文件: {error}")
+        except ValueError as error:
+            self._send_error_json(HTTPStatus.BAD_REQUEST, str(error))
+        except Exception as error:
+            self._send_error_json(
+                HTTPStatus.INTERNAL_SERVER_ERROR, f"导入失败: {error}"
+            )
+
+    def _normalize_import_json(self, raw: dict) -> dict:
+        """Normalize imported JSON to storage-dump format.
+
+        Accepts two shapes:
+          1. New-format storage dump: { "MyLocalNewTabData": {...}, ... }
+          2. Legacy direct format:    { "categories": [...], "activeCategory": "...", ... }
+
+        Returns a dict suitable for ``set_storage``.
+        """
+        data_key = "MyLocalNewTabData"
+        settings_key = "MyLocalNewTabSettings"
+
+        # Already in storage-dump format
+        if data_key in raw and isinstance(raw[data_key], (dict, list)):
+            return raw
+
+        # Legacy direct format — wrap into storage-dump structure
+        if "categories" in raw and isinstance(raw.get("categories"), list):
+            storage: dict = {data_key: raw}
+            # Extract settings-level fields if present
+            bg = raw.get("background")
+            ui_opacity = raw.get("uiOpacity")
+            if bg or ui_opacity is not None:
+                settings = {}
+                if bg:
+                    settings["background"] = bg
+                if ui_opacity is not None:
+                    settings["uiOpacity"] = ui_opacity
+                storage[settings_key] = settings
+            return storage
+
+        raise ValueError(
+            "无法识别的 JSON 数据格式：缺少 categories 或 MyLocalNewTabData 字段"
+        )
+
+    # ---- storage endpoints (require auth) --------------------------------
+
     def _handle_storage_get(self) -> None:
+        user = self._require_auth()
+        if not user:
+            return
         try:
             payload = self._read_json()
             area = normalize_area(payload.get("area"))
@@ -526,7 +1506,7 @@ class WebNavHandler(BaseHTTPRequestHandler):
                 keys = [keys_raw]
             else:
                 keys = []
-            items = self.db.get_storage(area, keys)
+            items = self.db.get_storage(user["id"], area, keys)
             self._send_json(HTTPStatus.OK, {"ok": True, "items": items})
         except ValueError as error:
             self._send_error_json(HTTPStatus.BAD_REQUEST, str(error))
@@ -536,13 +1516,16 @@ class WebNavHandler(BaseHTTPRequestHandler):
             )
 
     def _handle_storage_set(self) -> None:
+        user = self._require_auth()
+        if not user:
+            return
         try:
             payload = self._read_json()
             area = normalize_area(payload.get("area"))
             items = payload.get("items") or {}
             if not isinstance(items, dict):
                 raise ValueError("items 必须是对象")
-            self.db.set_storage(area, items)
+            self.db.set_storage(user["id"], area, items)
             self._send_json(HTTPStatus.OK, {"ok": True})
         except ValueError as error:
             self._send_error_json(HTTPStatus.BAD_REQUEST, str(error))
@@ -552,13 +1535,16 @@ class WebNavHandler(BaseHTTPRequestHandler):
             )
 
     def _handle_storage_remove(self) -> None:
+        user = self._require_auth()
+        if not user:
+            return
         try:
             payload = self._read_json()
             area = normalize_area(payload.get("area"))
             keys = payload.get("keys") or []
             if not isinstance(keys, list):
                 raise ValueError("keys 必须是数组")
-            self.db.remove_storage(area, [str(k) for k in keys])
+            self.db.remove_storage(user["id"], area, [str(k) for k in keys])
             self._send_json(HTTPStatus.OK, {"ok": True})
         except ValueError as error:
             self._send_error_json(HTTPStatus.BAD_REQUEST, str(error))
@@ -686,13 +1672,23 @@ class WebNavHandler(BaseHTTPRequestHandler):
             )
 
     def _handle_assets_cleanup(self) -> None:
+        user = self._require_auth()
+        if not user:
+            return
         try:
             payload = self._read_json()
             active_ids = payload.get("activeIds") or []
             if not isinstance(active_ids, list):
                 raise ValueError("activeIds 必须是数组")
             active_ids = [str(i) for i in active_ids if i]
-            grace_days = int(payload.get("graceDays", 7))
+            # Reject empty activeIds to prevent accidental deletion of all assets
+            if not active_ids:
+                self._send_json(
+                    HTTPStatus.OK,
+                    {"ok": True, "deleted": 0, "skipped": "empty activeIds"},
+                )
+                return
+            grace_days = int(payload.get("graceDays", 30))
             deleted = self.db.cleanup_unused_assets(active_ids, grace_days=grace_days)
             self._send_json(
                 HTTPStatus.OK,
@@ -730,10 +1726,26 @@ class WebNavHandler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionError, OSError):
             pass
 
-    def _handle_static(self, request_path: str) -> None:
+    def _handle_static(
+        self, request_path: str, parsed: urllib.parse.ParseResult | None = None
+    ) -> None:
         path = request_path or "/"
         if path == "/":
             rel = "newtab.html"
+        elif path == "/admin":
+            # Verify admin token from query parameter
+            if parsed:
+                qs = urllib.parse.parse_qs(parsed.query or "")
+                token = (qs.get("token") or [None])[0]
+            else:
+                token = None
+            if not self.db.verify_admin_token(token):
+                self._send_error_json(
+                    HTTPStatus.FORBIDDEN,
+                    "无效的管理员令牌，请使用正确的带 token 的链接访问管理面板",
+                )
+                return
+            rel = "admin.html"
         else:
             rel = urllib.parse.unquote(path.lstrip("/"))
             if not rel:
@@ -777,6 +1789,297 @@ class WebNavHandler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionError, OSError):
             pass
 
+    # ---- admin API -------------------------------------------------------
+
+    def _route_admin_get(self, parsed: urllib.parse.ParseResult) -> None:
+        if not self._require_admin_token(parsed):
+            return
+        if parsed.path == "/api/admin/users":
+            self._handle_admin_list_users()
+        elif parsed.path == "/api/admin/logs":
+            self._handle_admin_get_logs(parsed)
+        else:
+            self._send_error_json(HTTPStatus.NOT_FOUND, "接口不存在")
+
+    def _route_admin_post(self, parsed: urllib.parse.ParseResult) -> None:
+        if not self._require_admin_token(parsed):
+            return
+        if parsed.path == "/api/admin/users":
+            self._handle_admin_create_user()
+        elif parsed.path == "/api/admin/logs/cleanup":
+            self._handle_admin_cleanup_logs()
+        elif parsed.path == "/api/admin/token/regenerate":
+            self._handle_admin_regenerate_token()
+        else:
+            self._send_error_json(HTTPStatus.NOT_FOUND, "接口不存在")
+
+    def _route_admin_put(self, parsed: urllib.parse.ParseResult) -> None:
+        if not self._require_admin_token(parsed):
+            return
+        m = re.fullmatch(r"/api/admin/users/([0-9a-f]{32})/role", parsed.path)
+        if m:
+            self._handle_admin_update_role(m.group(1))
+            return
+        m = re.fullmatch(r"/api/admin/users/([0-9a-f]{32})", parsed.path)
+        if m:
+            self._handle_admin_reset_password(m.group(1))
+            return
+        self._send_error_json(HTTPStatus.NOT_FOUND, "接口不存在")
+
+    def _route_admin_delete(self, parsed: urllib.parse.ParseResult) -> None:
+        if not self._require_admin_token(parsed):
+            return
+        m = re.fullmatch(r"/api/admin/users/([0-9a-f]{32})", parsed.path)
+        if m:
+            self._handle_admin_delete_user(m.group(1))
+            return
+        self._send_error_json(HTTPStatus.NOT_FOUND, "接口不存在")
+
+    def _handle_admin_list_users(self) -> None:
+        admin = self._require_admin()
+        if not admin:
+            return
+        self._send_json(HTTPStatus.OK, {"ok": True, "users": self.db.list_users()})
+
+    def _handle_admin_create_user(self) -> None:
+        admin = self._require_admin()
+        if not admin:
+            return
+        try:
+            payload = self._read_json()
+            username = (payload.get("username") or "").strip()
+            password = payload.get("password") or ""
+            role = payload.get("role", "user")
+            if not username:
+                raise ValueError("用户名不能为空")
+            if not password:
+                raise ValueError("密码不能为空")
+            if role not in ("user", "admin"):
+                raise ValueError("角色必须是 user 或 admin")
+            if self.db.get_user_by_username(username):
+                raise ValueError("用户名已存在")
+
+            new_user = self.db.create_user(username, password, role=role)
+            self.db.seed_user_default_data(new_user["id"])
+            ip = self._get_client_ip()
+            self.db.add_admin_log(
+                admin_id=admin["id"],
+                admin_username=admin["username"],
+                action="create_user",
+                target_id=new_user["id"],
+                target_username=username,
+                detail=json.dumps({"role": role}),
+                ip=ip,
+            )
+            self._send_json(HTTPStatus.OK, {"ok": True, "user": new_user})
+        except ValueError as error:
+            self._send_error_json(HTTPStatus.BAD_REQUEST, str(error))
+
+    def _handle_admin_delete_user(self, target_id: str) -> None:
+        admin = self._require_admin()
+        if not admin:
+            return
+        if target_id == admin["id"]:
+            self._send_error_json(HTTPStatus.BAD_REQUEST, "不能删除自己")
+            return
+        target = self.db.get_user_by_id(target_id)
+        if not target:
+            self._send_error_json(HTTPStatus.NOT_FOUND, "用户不存在")
+            return
+        if target["role"] == "admin":
+            self._send_error_json(
+                HTTPStatus.BAD_REQUEST, "不能删除管理员账户，请先降级"
+            )
+            return
+        self.db.delete_user(target_id)
+        ip = self._get_client_ip()
+        self.db.add_admin_log(
+            admin_id=admin["id"],
+            admin_username=admin["username"],
+            action="delete_user",
+            target_id=target_id,
+            target_username=target["username"],
+            ip=ip,
+        )
+        self._send_json(HTTPStatus.OK, {"ok": True})
+
+    def _handle_admin_update_role(self, target_id: str) -> None:
+        admin = self._require_admin()
+        if not admin:
+            return
+        if target_id == admin["id"]:
+            self._send_error_json(HTTPStatus.BAD_REQUEST, "不能修改自己的角色")
+            return
+        target = self.db.get_user_by_id(target_id)
+        if not target:
+            self._send_error_json(HTTPStatus.NOT_FOUND, "用户不存在")
+            return
+        try:
+            payload = self._read_json()
+            new_role = payload.get("role", "")
+            if new_role not in ("user", "admin"):
+                raise ValueError("角色必须是 user 或 admin")
+            if target["role"] == "admin" and new_role == "user":
+                if self.db.count_admins() <= 1:
+                    raise ValueError("至少需要保留一个管理员")
+            old_role = target["role"]
+            self.db.update_user_role(target_id, new_role)
+            ip = self._get_client_ip()
+            self.db.add_admin_log(
+                admin_id=admin["id"],
+                admin_username=admin["username"],
+                action="role_change",
+                target_id=target_id,
+                target_username=target["username"],
+                detail=json.dumps({"old_role": old_role, "new_role": new_role}),
+                ip=ip,
+            )
+            self._send_json(HTTPStatus.OK, {"ok": True})
+        except ValueError as error:
+            self._send_error_json(HTTPStatus.BAD_REQUEST, str(error))
+
+    def _handle_admin_reset_password(self, target_id: str) -> None:
+        admin = self._require_admin()
+        if not admin:
+            return
+        target = self.db.get_user_by_id(target_id)
+        if not target:
+            self._send_error_json(HTTPStatus.NOT_FOUND, "用户不存在")
+            return
+        if target["role"] == "admin" and target_id != admin["id"]:
+            self._send_error_json(HTTPStatus.BAD_REQUEST, "不能重置其他管理员的密码")
+            return
+        try:
+            payload = self._read_json()
+            new_password = payload.get("password", "")
+            if not new_password:
+                raise ValueError("密码不能为空")
+            self.db.update_user_profile(target_id, password=new_password)
+            ip = self._get_client_ip()
+            self.db.add_admin_log(
+                admin_id=admin["id"],
+                admin_username=admin["username"],
+                action="reset_password",
+                target_id=target_id,
+                target_username=target["username"],
+                ip=ip,
+            )
+            self._send_json(HTTPStatus.OK, {"ok": True})
+        except ValueError as error:
+            self._send_error_json(HTTPStatus.BAD_REQUEST, str(error))
+
+    def _handle_admin_get_logs(self, parsed: urllib.parse.ParseResult) -> None:
+        admin = self._require_admin()
+        if not admin:
+            return
+        qs = urllib.parse.parse_qs(parsed.query or "")
+        page = int((qs.get("page") or ["1"])[0])
+        page_size = int((qs.get("pageSize") or ["30"])[0])
+        logs, total = self.db.get_admin_logs(page, page_size)
+        self._send_json(HTTPStatus.OK, {"ok": True, "logs": logs, "total": total})
+
+    def _handle_admin_cleanup_logs(self) -> None:
+        admin = self._require_admin()
+        if not admin:
+            return
+        try:
+            payload = self._read_json()
+            before_days = int(payload.get("beforeDays", 30))
+            if before_days < 1:
+                raise ValueError("天数必须大于 0")
+            exported, deleted = self.db.cleanup_admin_logs(before_days)
+            ip = self._get_client_ip()
+            self.db.add_admin_log(
+                admin_id=admin["id"],
+                admin_username=admin["username"],
+                action="cleanup_logs",
+                detail=json.dumps({"deleted": deleted, "before_days": before_days}),
+                ip=ip,
+            )
+            self._send_json(
+                HTTPStatus.OK, {"ok": True, "deleted": deleted, "exported": exported}
+            )
+        except ValueError as error:
+            self._send_error_json(HTTPStatus.BAD_REQUEST, str(error))
+
+    def _handle_admin_regenerate_token(self) -> None:
+        admin = self._require_admin()
+        if not admin:
+            return
+        new_token = self.db.generate_admin_token()
+        ip = self._get_client_ip()
+        self.db.add_admin_log(
+            admin_id=admin["id"],
+            admin_username=admin["username"],
+            action="regenerate_token",
+            detail=json.dumps({"note": "admin token regenerated"}),
+            ip=ip,
+        )
+        self._send_json(HTTPStatus.OK, {"ok": True, "token": new_token})
+
+
+# ---------------------------------------------------------------------------
+# Startup
+# ---------------------------------------------------------------------------
+
+
+def setup_admin(db: Database) -> str | None:
+    """Ensure at least one admin exists. Returns admin user_id or None if
+    waiting for web-based setup."""
+    if db.count_users() > 0:
+        users = db.list_users()
+        admin_id = None
+        for u in users:
+            if u["role"] == "admin":
+                admin_id = u["id"]
+                break
+        if not admin_id:
+            first = users[0]
+            db.update_user_role(first["id"], "admin")
+            admin_id = first["id"]
+            print(f"Promoted user '{first['username']}' to admin")
+
+        # Ensure admin token exists (compatibility with upgrades)
+        if not db.get_setting("admin_token"):
+            token = db.generate_admin_token()
+            print(f"\n{'=' * 50}")
+            print("  WebNav 管理员令牌已自动生成（升级兼容）")
+            print(f"  令牌: {token}")
+            print(f"  管理面板: /admin?token={token}")
+            print(f"{'=' * 50}\n")
+        return admin_id
+
+    # No users yet
+    admin_user = os.environ.get("WEBNAV_ADMIN_USER", "").strip()
+    admin_pass = os.environ.get("WEBNAV_ADMIN_PASSWORD", "").strip()
+
+    if admin_user and admin_pass:
+        print(f"Creating admin user from environment: {admin_user}")
+        new_admin = db.create_user(admin_user, admin_pass, role="admin")
+        token = db.generate_admin_token()
+        db.add_admin_log(
+            admin_id=new_admin["id"],
+            admin_username=admin_user,
+            action="init_admin",
+            target_id=new_admin["id"],
+            target_username=admin_user,
+            detail=json.dumps({"method": "env"}),
+        )
+        print(f"Admin user created: {admin_user} (id: {new_admin['id']})")
+        print(f"\n{'=' * 50}")
+        print(f"  管理员令牌: {token}")
+        print(f"  管理面板: /admin?token={token}")
+        print(f"  请妥善保管此令牌！")
+        print(f"{'=' * 50}\n")
+        return new_admin["id"]
+
+    # No env vars, no users → wait for web setup
+    print(f"\n{'=' * 50}")
+    print("  WebNav 首次启动 — 等待通过 Web 界面完成初始化")
+    print("  请在浏览器中打开服务地址来设置管理员账户")
+    print(f"{'=' * 50}\n")
+    return None
+
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
@@ -793,12 +2096,23 @@ def main() -> None:
     data_dir = Path(args.data_dir).resolve()
     db = Database(data_dir / "webnav.db")
 
+    admin_id = setup_admin(db)
+
+    if admin_id is not None:
+        db._finish_storage_migration(admin_id)
+        print("Seeding default icons...")
+        db.seed_default_icons()
+        db.seed_user_default_data(admin_id)
+    else:
+        print("Seeding default icons...")
+        db.seed_default_icons()
+
+    rate_limiter = LoginRateLimiter()
+    _start_rate_limiter_cleanup(rate_limiter)
+
     WebNavHandler.db = db
     WebNavHandler.static_root = WORKSPACE_ROOT
-
-    server = ThreadingHTTPServer((args.host, args.port), WebNavHandler)
-    print(f"WebNav server listening on http://{args.host}:{args.port}")
-    print(f"SQLite DB: {(data_dir / 'webnav.db')}")
+    WebNavHandler.rate_limiter = rate_limiter
 
     # Startup: auto-cleanup stale orphan assets (>30 days, unreferenced)
     try:
@@ -807,6 +2121,17 @@ def main() -> None:
             print(f"Startup cleanup: removed {cleaned} stale asset(s)")
     except Exception as e:
         print(f"Startup cleanup warning: {e}")
+
+    server = ThreadingHTTPServer((args.host, args.port), WebNavHandler)
+    print(f"\nWebNav server listening on http://{args.host}:{args.port}")
+    print(f"SQLite DB: {data_dir / 'webnav.db'}")
+    admin_token = db.get_setting("admin_token")
+    if admin_token:
+        print(
+            f"Admin panel: http://{args.host}:{args.port}/admin?token={admin_token}\n"
+        )
+    else:
+        print("Admin panel: 待初始化后可用\n")
 
     try:
         server.serve_forever()
