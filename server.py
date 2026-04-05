@@ -41,6 +41,23 @@ RATE_LIMIT_MAX_FAILURES = 10
 RATE_LIMIT_WINDOW_SECONDS = 600  # 10 minutes
 RATE_LIMIT_CLEANUP_INTERVAL = 3600  # 1 hour
 
+# Data backup (change-triggered)
+BACKUP_MAX_PER_USER = 3  # keep last 3 backups per user
+
+# Default bookmark URLs used to detect data reset
+DEFAULT_BOOKMARK_URLS = frozenset(
+    bm["url"]
+    for bm in [
+        {"file": "google.png", "title": "Google", "url": "https://www.google.com"},
+        {
+            "file": "bilibili.png",
+            "title": "Bilibili",
+            "url": "https://www.bilibili.com",
+        },
+        {"file": "github.png", "title": "GitHub", "url": "https://github.com"},
+    ]
+)
+
 EXT_BY_MIME = {
     "image/jpeg": "jpg",
     "image/jpg": "jpg",
@@ -268,6 +285,16 @@ class Database:
                     created_at INTEGER NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS idx_assets_created_at ON assets(created_at DESC);
+
+                CREATE TABLE IF NOT EXISTS storage_backups (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user_id TEXT NOT NULL,
+                    area TEXT NOT NULL,
+                    snapshot TEXT NOT NULL,
+                    created_at INTEGER NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_storage_backups_user_created
+                    ON storage_backups(user_id, created_at DESC);
                 """
             )
             # Migrate old storage table (no user_id column) to new schema
@@ -814,6 +841,172 @@ class Database:
                     pass
             return deleted
 
+    # ---- change-triggered backup & auto-restore -------------------------
+
+    def create_storage_backup(self, user_id: str) -> bool:
+        """Snapshot all storage rows for a user and save as a backup.
+        Returns True if a backup was actually created (data changed or no prior backup).
+        """
+        all_data = self.get_storage(user_id, "local", None)
+        snapshot = json.dumps(all_data, ensure_ascii=False, sort_keys=True)
+        ts = now_ts()
+        with self.lock:
+            # Check if the latest backup is identical (skip if unchanged)
+            last = self.conn.execute(
+                "SELECT snapshot FROM storage_backups WHERE user_id = ? ORDER BY created_at DESC LIMIT 1",
+                (user_id,),
+            ).fetchone()
+            if last and last["snapshot"] == snapshot:
+                return False
+            self.conn.execute(
+                "INSERT INTO storage_backups (user_id, area, snapshot, created_at) VALUES (?, 'local', ?, ?)",
+                (user_id, snapshot, ts),
+            )
+            # Prune old backups beyond BACKUP_MAX_PER_USER
+            self.conn.execute(
+                """
+                DELETE FROM storage_backups
+                WHERE user_id = ? AND id NOT IN (
+                    SELECT id FROM storage_backups
+                    WHERE user_id = ?
+                    ORDER BY created_at DESC
+                    LIMIT ?
+                )
+                """,
+                (user_id, user_id, BACKUP_MAX_PER_USER),
+            )
+            self.conn.commit()
+        return True
+
+    def count_storage_backups(self, user_id: str) -> int:
+        """Return the number of backups for a user."""
+        with self.lock:
+            row = self.conn.execute(
+                "SELECT COUNT(*) AS cnt FROM storage_backups WHERE user_id = ?",
+                (user_id,),
+            ).fetchone()
+            return row["cnt"] if row else 0
+
+    def _is_default_data(self, data: dict[str, Any] | None) -> bool:
+        """Check if storage data looks like a freshly-seeded default dataset.
+
+        Default data has:
+        - Only MyLocalNewTabData key (possibly with MyLocalNewTabSettings)
+        - A single category named '常用'
+        - Only bookmarks whose URLs match DEFAULT_BOOKMARK_URLS
+        """
+        if not data or not isinstance(data, dict):
+            return True  # empty = default
+        tab_data = data.get("MyLocalNewTabData")
+        if not tab_data or not isinstance(tab_data, dict):
+            return True
+        categories = tab_data.get("categories")
+        if not isinstance(categories, list):
+            return True
+        # More than 1 category means user customised
+        if len(categories) != 1:
+            return False
+        cat = categories[0]
+        if not isinstance(cat, dict):
+            return True
+        # Category must be named '常用' (default seed name)
+        if cat.get("name") != "常用":
+            return False
+        bookmarks = cat.get("bookmarks")
+        if not isinstance(bookmarks, list):
+            return True
+        # Empty bookmarks also counts as default/lost
+        if not bookmarks:
+            return True
+        # All bookmark URLs must be in the default set
+        bm_urls = {bm.get("url") for bm in bookmarks if isinstance(bm, dict)}
+        return bm_urls <= DEFAULT_BOOKMARK_URLS
+
+    def auto_restore_if_data_lost(
+        self, user_id: str, current_data: dict[str, Any]
+    ) -> dict[str, Any] | None:
+        """If the user has >= BACKUP_MAX_PER_USER backups and current data is
+        default/empty, this is abnormal data loss. Auto-restore from the most
+        recent backup and return the restored data.
+        Returns None if no restore was needed."""
+        if not self._is_default_data(current_data):
+            return None
+        backup_count = self.count_storage_backups(user_id)
+        if backup_count < BACKUP_MAX_PER_USER:
+            return None  # not enough history, could be a new user
+        # Data looks like default but user had real data before — data loss!
+        with self.lock:
+            latest = self.conn.execute(
+                "SELECT id, snapshot FROM storage_backups WHERE user_id = ? ORDER BY created_at DESC LIMIT 1",
+                (user_id,),
+            ).fetchone()
+        if not latest:
+            return None
+        snapshot = json.loads(latest["snapshot"])
+        # Verify the backup itself is not default data
+        if self._is_default_data(snapshot):
+            return None
+        # Restore: clear current storage and write snapshot
+        with self.lock:
+            self.conn.execute(
+                "DELETE FROM storage WHERE user_id = ? AND area = 'local'",
+                (user_id,),
+            )
+            self.conn.commit()
+        self.set_storage(user_id, "local", snapshot)
+        print(
+            f"Auto-restore: recovered data for user {user_id} from backup #{latest['id']}"
+        )
+        return snapshot
+
+    def list_storage_backups(
+        self, user_id: str, limit: int = 24
+    ) -> list[dict[str, Any]]:
+        """Return recent backups for a user (without full snapshot data)."""
+        with self.lock:
+            rows = self.conn.execute(
+                "SELECT id, user_id, area, created_at FROM storage_backups "
+                "WHERE user_id = ? ORDER BY created_at DESC LIMIT ?",
+                (user_id, limit),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def restore_storage_backup(self, user_id: str, backup_id: int) -> bool:
+        """Restore a user's storage from a backup snapshot.
+        Creates a new backup of current data before restoring.
+        Returns True on success."""
+        with self.lock:
+            row = self.conn.execute(
+                "SELECT snapshot FROM storage_backups WHERE id = ? AND user_id = ?",
+                (backup_id, user_id),
+            ).fetchone()
+        if not row:
+            return False
+        snapshot = json.loads(row["snapshot"])
+        # Create a safety backup of current data before restoring
+        self.create_storage_backup(user_id)
+        # Clear current storage and write snapshot
+        with self.lock:
+            self.conn.execute(
+                "DELETE FROM storage WHERE user_id = ? AND area = 'local'",
+                (user_id,),
+            )
+            self.conn.commit()
+        self.set_storage(user_id, "local", snapshot)
+        return True
+
+    def backup_all_users(self) -> int:
+        """Create backups for all users. Returns count of backups created."""
+        users = self.list_users()
+        count = 0
+        for u in users:
+            try:
+                if self.create_storage_backup(u["id"]):
+                    count += 1
+            except Exception as e:
+                print(f"Backup failed for user {u['username']}: {e}")
+        return count
+
 
 def fetch_remote_binary(url: str, max_bytes: int) -> tuple[bytes, str, str]:
     parsed = urllib.parse.urlparse(url)
@@ -958,6 +1151,9 @@ class WebNavHandler(BaseHTTPRequestHandler):
         if parsed.path == "/api/auth/me":
             self._handle_auth_me()
             return
+        if parsed.path == "/api/storage/backups":
+            self._handle_storage_list_backups()
+            return
         if parsed.path.startswith("/api/admin/"):
             self._route_admin_get(parsed)
             return
@@ -989,6 +1185,9 @@ class WebNavHandler(BaseHTTPRequestHandler):
             return
         if parsed.path == "/api/storage/remove":
             self._handle_storage_remove()
+            return
+        if parsed.path == "/api/storage/restore":
+            self._handle_storage_restore()
             return
         if parsed.path == "/api/assets":
             self._handle_assets_create(parsed)
@@ -1391,6 +1590,12 @@ class WebNavHandler(BaseHTTPRequestHandler):
         if not user:
             return
         try:
+            # Create backup before import overwrites data
+            try:
+                self.db.create_storage_backup(user["id"])
+            except Exception as e:
+                print(f"Pre-import backup failed for user {user['id']}: {e}")
+
             body = self._read_body()
             if not body:
                 raise ValueError("请求体为空")
@@ -1507,6 +1712,13 @@ class WebNavHandler(BaseHTTPRequestHandler):
             else:
                 keys = []
             items = self.db.get_storage(user["id"], area, keys)
+            # Auto-restore if data looks like unexpected reset to defaults
+            if area == "local" and (
+                keys is None or "MyLocalNewTabData" in (keys or [])
+            ):
+                restored = self.db.auto_restore_if_data_lost(user["id"], items)
+                if restored is not None:
+                    items = restored
             self._send_json(HTTPStatus.OK, {"ok": True, "items": items})
         except ValueError as error:
             self._send_error_json(HTTPStatus.BAD_REQUEST, str(error))
@@ -1525,6 +1737,12 @@ class WebNavHandler(BaseHTTPRequestHandler):
             items = payload.get("items") or {}
             if not isinstance(items, dict):
                 raise ValueError("items 必须是对象")
+            # Create backup before modifying bookmark data
+            if area == "local" and "MyLocalNewTabData" in items:
+                try:
+                    self.db.create_storage_backup(user["id"])
+                except Exception as e:
+                    print(f"Pre-write backup failed for user {user['id']}: {e}")
             self.db.set_storage(user["id"], area, items)
             self._send_json(HTTPStatus.OK, {"ok": True})
         except ValueError as error:
@@ -1551,6 +1769,40 @@ class WebNavHandler(BaseHTTPRequestHandler):
         except Exception as error:
             self._send_error_json(
                 HTTPStatus.INTERNAL_SERVER_ERROR, f"删除存储失败: {error}"
+            )
+
+    def _handle_storage_list_backups(self) -> None:
+        user = self._require_auth()
+        if not user:
+            return
+        try:
+            backups = self.db.list_storage_backups(user["id"])
+            self._send_json(HTTPStatus.OK, {"ok": True, "backups": backups})
+        except Exception as error:
+            self._send_error_json(
+                HTTPStatus.INTERNAL_SERVER_ERROR, f"获取备份列表失败: {error}"
+            )
+
+    def _handle_storage_restore(self) -> None:
+        user = self._require_auth()
+        if not user:
+            return
+        try:
+            payload = self._read_json()
+            backup_id = payload.get("backupId")
+            if not backup_id:
+                raise ValueError("backupId 不能为空")
+            backup_id = int(backup_id)
+            ok = self.db.restore_storage_backup(user["id"], backup_id)
+            if not ok:
+                self._send_error_json(HTTPStatus.NOT_FOUND, "备份记录不存在")
+                return
+            self._send_json(HTTPStatus.OK, {"ok": True})
+        except ValueError as error:
+            self._send_error_json(HTTPStatus.BAD_REQUEST, str(error))
+        except Exception as error:
+            self._send_error_json(
+                HTTPStatus.INTERNAL_SERVER_ERROR, f"恢复备份失败: {error}"
             )
 
     def _handle_assets_create(self, parsed: urllib.parse.ParseResult) -> None:
@@ -2113,6 +2365,18 @@ def main() -> None:
     WebNavHandler.db = db
     WebNavHandler.static_root = WORKSPACE_ROOT
     WebNavHandler.rate_limiter = rate_limiter
+
+    # Startup: create initial backup for all users
+    try:
+        backup_count = db.backup_all_users()
+        if backup_count > 0:
+            print(f"Startup backup: created {backup_count} backup(s)")
+    except Exception as e:
+        print(f"Startup backup warning: {e}")
+
+    print(
+        "Change-triggered backup enabled (backup before each data write, keep last 3 per user)"
+    )
 
     # Startup: auto-cleanup stale orphan assets (>30 days, unreferenced)
     try:

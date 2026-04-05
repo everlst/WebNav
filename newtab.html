@@ -274,6 +274,21 @@
                 </div>
 
                 <div class="settings-section">
+                    <h4>数据备份与恢复</h4>
+                    <div class="backup-restore-card">
+                        <p class="tips" style="margin-bottom: 10px;">每次修改数据时自动创建备份（最多保留 3 份）。若检测到数据异常丢失，系统会自动恢复最近一次备份。也可以手动恢复到任意备份。</p>
+                        <div class="backup-actions-row">
+                            <button type="button" id="loadBackupsBtn" class="btn-secondary btn-compact">查看可用备份</button>
+                        </div>
+                        <div id="backupListContainer" class="backup-list-container hidden">
+                            <div id="backupList" class="backup-list">
+                                <p class="tips">加载中...</p>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+
+                <div class="settings-section">
                     <h4>数据转移</h4>
                     <div class="form-group">
                         <label for="importSource">选择导入数据来源</label>

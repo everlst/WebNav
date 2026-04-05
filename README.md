@@ -15,8 +15,9 @@
 
 | 版本 |  日期  | 更新内容                                                                 |
 | :--: | :----: | :----------------------------------------------------------------------- |
+| v2.1 | 2026-4 | 备份系统上线                                                             |
 | v2.0 | 2026-3 | 多用户系统、管理面板、登录认证、用户资料管理、审计日志、ZIP 导入导出     |
-| v1.2 | 2026-2 | 显示 bug 修复                                                           |
+| v1.2 | 2026-2 | 显示 bug 修复                                                            |
 | v1.1 | 2026-2 | 功能修复                                                                 |
 |  v1  | 2026-2 | 继承于浏览器扩展版本，将数据存储于本地 SQLite 数据库中，去除云端同步模式 |
 
@@ -144,17 +145,17 @@
     version: "3.8"
 
     services:
-      webnav:
-        image: evlst/webnav:latest
-        container_name: webnav
-        ports:
-          - "19792:19792"
-        volumes:
-          - ./data:/data
-        environment:
-          - WEBNAV_ADMIN_USER=admin         # 可选：自动创建管理员
-          - WEBNAV_ADMIN_PASSWORD=admin123   # 可选：管理员密码
-        restart: always
+        webnav:
+            image: evlst/webnav:latest
+            container_name: webnav
+            ports:
+                - "19792:19792"
+            volumes:
+                - ./data:/data
+            environment:
+                - WEBNAV_ADMIN_USER=admin # 可选：自动创建管理员
+                - WEBNAV_ADMIN_PASSWORD=admin123 # 可选：管理员密码
+            restart: always
     ```
 
 2. 启动服务：
@@ -190,10 +191,10 @@ docker run -d \
 
 #### 数据持久化
 
-| 项目     | 容器内路径            | 说明                         |
-| -------- | --------------------- | ---------------------------- |
-| 数据库   | `/data/webnav.db`     | SQLite 数据库，包含所有数据  |
-| 挂载点   | `/data`               | 需挂载到宿主机以持久化       |
+| 项目   | 容器内路径        | 说明                        |
+| ------ | ----------------- | --------------------------- |
+| 数据库 | `/data/webnav.db` | SQLite 数据库，包含所有数据 |
+| 挂载点 | `/data`           | 需挂载到宿主机以持久化      |
 
 #### 浏览器扩展模式（可选）
 
@@ -378,43 +379,43 @@ docker run -d \
 
 ### 🔧 环境变量
 
-| 变量名                   | 默认值  | 说明                             |
-| ------------------------ | ------- | -------------------------------- |
-| `WEBNAV_DATA_DIR`        | `/data` | 数据目录路径                     |
-| `WEBNAV_ADMIN_USER`      | （空）  | 自动创建管理员的用户名           |
-| `WEBNAV_ADMIN_PASSWORD`  | （空）  | 自动创建管理员的密码             |
+| 变量名                  | 默认值  | 说明                   |
+| ----------------------- | ------- | ---------------------- |
+| `WEBNAV_DATA_DIR`       | `/data` | 数据目录路径           |
+| `WEBNAV_ADMIN_USER`     | （空）  | 自动创建管理员的用户名 |
+| `WEBNAV_ADMIN_PASSWORD` | （空）  | 自动创建管理员的密码   |
 
 ---
 
 ### 🌐 API 接口
 
-| 方法   | 路径                          | 说明             | 认证     |
-| ------ | ----------------------------- | ---------------- | -------- |
-| GET    | `/api/health`                 | 健康检查         | 无       |
+| 方法   | 路径                          | 说明               | 认证     |
+| ------ | ----------------------------- | ------------------ | -------- |
+| GET    | `/api/health`                 | 健康检查           | 无       |
 | GET    | `/api/setup/status`           | 检查是否需要初始化 | 无       |
-| POST   | `/api/setup/init`             | 首次初始化管理员 | 无       |
-| POST   | `/api/auth/login`             | 用户登录         | 无       |
-| POST   | `/api/auth/logout`            | 用户登出         | Session  |
-| GET    | `/api/auth/me`                | 获取当前用户信息 | Session  |
-| POST   | `/api/auth/profile`           | 修改用户资料     | Session  |
-| POST   | `/api/storage/get`            | 读取存储数据     | Session  |
-| POST   | `/api/storage/set`            | 写入存储数据     | Session  |
-| POST   | `/api/storage/remove`         | 删除存储数据     | Session  |
-| POST   | `/api/assets`                 | 上传资源文件     | 无       |
-| POST   | `/api/assets/fetch`           | 远程拉取资源     | 无       |
-| POST   | `/api/assets/cleanup`         | 清理未使用资源   | Session  |
-| GET    | `/assets/<id>.<ext>`          | 获取资源文件     | 无       |
-| POST   | `/api/export`                 | 导出数据（ZIP）  | Session  |
-| POST   | `/api/import`                 | 导入数据         | Session  |
-| POST   | `/api/fetch/text`             | 远程拉取文本     | 无       |
-| GET    | `/api/admin/users`            | 用户列表         | 管理令牌 |
-| POST   | `/api/admin/users`            | 创建用户         | 管理令牌 |
-| PUT    | `/api/admin/users/<id>`       | 重置密码         | 管理令牌 |
-| PUT    | `/api/admin/users/<id>/role`  | 修改角色         | 管理令牌 |
-| DELETE | `/api/admin/users/<id>`       | 删除用户         | 管理令牌 |
-| GET    | `/api/admin/logs`             | 获取审计日志     | 管理令牌 |
-| POST   | `/api/admin/logs/cleanup`     | 清理旧日志       | 管理令牌 |
-| POST   | `/api/admin/token/regenerate` | 重新生成令牌     | 管理令牌 |
+| POST   | `/api/setup/init`             | 首次初始化管理员   | 无       |
+| POST   | `/api/auth/login`             | 用户登录           | 无       |
+| POST   | `/api/auth/logout`            | 用户登出           | Session  |
+| GET    | `/api/auth/me`                | 获取当前用户信息   | Session  |
+| POST   | `/api/auth/profile`           | 修改用户资料       | Session  |
+| POST   | `/api/storage/get`            | 读取存储数据       | Session  |
+| POST   | `/api/storage/set`            | 写入存储数据       | Session  |
+| POST   | `/api/storage/remove`         | 删除存储数据       | Session  |
+| POST   | `/api/assets`                 | 上传资源文件       | 无       |
+| POST   | `/api/assets/fetch`           | 远程拉取资源       | 无       |
+| POST   | `/api/assets/cleanup`         | 清理未使用资源     | Session  |
+| GET    | `/assets/<id>.<ext>`          | 获取资源文件       | 无       |
+| POST   | `/api/export`                 | 导出数据（ZIP）    | Session  |
+| POST   | `/api/import`                 | 导入数据           | Session  |
+| POST   | `/api/fetch/text`             | 远程拉取文本       | 无       |
+| GET    | `/api/admin/users`            | 用户列表           | 管理令牌 |
+| POST   | `/api/admin/users`            | 创建用户           | 管理令牌 |
+| PUT    | `/api/admin/users/<id>`       | 重置密码           | 管理令牌 |
+| PUT    | `/api/admin/users/<id>/role`  | 修改角色           | 管理令牌 |
+| DELETE | `/api/admin/users/<id>`       | 删除用户           | 管理令牌 |
+| GET    | `/api/admin/logs`             | 获取审计日志       | 管理令牌 |
+| POST   | `/api/admin/logs/cleanup`     | 清理旧日志         | 管理令牌 |
+| POST   | `/api/admin/token/regenerate` | 重新生成令牌       | 管理令牌 |
 
 ---
 
@@ -712,17 +713,17 @@ This project is 100% coded by AI. Thanks to Claude Sonnet 4.5, Claude Opus 4.5, 
     version: "3.8"
 
     services:
-      webnav:
-        image: evlst/webnav:latest
-        container_name: webnav
-        ports:
-          - "19792:19792"
-        volumes:
-          - ./data:/data
-        environment:
-          - WEBNAV_ADMIN_USER=admin         # Optional: auto-create admin
-          - WEBNAV_ADMIN_PASSWORD=admin123   # Optional: admin password
-        restart: always
+        webnav:
+            image: evlst/webnav:latest
+            container_name: webnav
+            ports:
+                - "19792:19792"
+            volumes:
+                - ./data:/data
+            environment:
+                - WEBNAV_ADMIN_USER=admin # Optional: auto-create admin
+                - WEBNAV_ADMIN_PASSWORD=admin123 # Optional: admin password
+            restart: always
     ```
 
 2. Start the service:
@@ -758,10 +759,10 @@ Two ways to create an admin account after starting:
 
 #### Data Persistence
 
-| Item      | Container Path       | Description                              |
-| --------- | -------------------- | ---------------------------------------- |
-| Database  | `/data/webnav.db`    | SQLite database, contains all data       |
-| Mount     | `/data`              | Must be mounted to host for persistence  |
+| Item     | Container Path    | Description                             |
+| -------- | ----------------- | --------------------------------------- |
+| Database | `/data/webnav.db` | SQLite database, contains all data      |
+| Mount    | `/data`           | Must be mounted to host for persistence |
 
 #### Browser Extension Mode (Optional)
 
@@ -892,11 +893,11 @@ Access the admin panel via `/admin?token=<admin-token>`, admin only.
 
 ### 🔧 Environment Variables
 
-| Variable                | Default | Description                         |
-| ----------------------- | ------- | ----------------------------------- |
-| `WEBNAV_DATA_DIR`       | `/data` | Data directory path                 |
-| `WEBNAV_ADMIN_USER`     | (empty) | Username for auto-created admin     |
-| `WEBNAV_ADMIN_PASSWORD` | (empty) | Password for auto-created admin     |
+| Variable                | Default | Description                     |
+| ----------------------- | ------- | ------------------------------- |
+| `WEBNAV_DATA_DIR`       | `/data` | Data directory path             |
+| `WEBNAV_ADMIN_USER`     | (empty) | Username for auto-created admin |
+| `WEBNAV_ADMIN_PASSWORD` | (empty) | Password for auto-created admin |
 
 ---
 

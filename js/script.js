@@ -6385,6 +6385,105 @@ async function handleStorageModeChange(mode) {
     updateStorageInfoVisibility(pendingStorageMode);
 }
 
+// ---- 数据备份与恢复 ----
+
+function formatBackupTime(timestamp) {
+    const date = new Date(timestamp * 1000);
+    return date.toLocaleString('zh-CN', {
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit',
+        hour: '2-digit',
+        minute: '2-digit',
+        second: '2-digit'
+    });
+}
+
+function formatTimeAgo(timestamp) {
+    const now = Math.floor(Date.now() / 1000);
+    const diff = now - timestamp;
+    if (diff < 60) return '刚刚';
+    if (diff < 3600) return `${Math.floor(diff / 60)} 分钟前`;
+    if (diff < 86400) return `${Math.floor(diff / 3600)} 小时前`;
+    return `${Math.floor(diff / 86400)} 天前`;
+}
+
+async function loadBackupList() {
+    const container = document.getElementById('backupListContainer');
+    const list = document.getElementById('backupList');
+    if (!container || !list) return;
+
+    container.classList.remove('hidden');
+    list.innerHTML = '<p class="tips">加载中...</p>';
+
+    try {
+        const response = await fetchWithTimeout(resolveApiUrl('/api/storage/backups'), {
+            method: 'GET',
+            credentials: 'same-origin'
+        }, 10000);
+        if (!response.ok) {
+            throw new Error(`HTTP ${response.status}`);
+        }
+        const data = await response.json();
+        if (!data.ok || !data.backups) {
+            throw new Error(data.error || '获取备份列表失败');
+        }
+        const backups = data.backups;
+        if (backups.length === 0) {
+            list.innerHTML = '<p class="backup-empty">暂无备份记录。系统会在每次修改数据时自动创建备份。</p>';
+            return;
+        }
+        list.innerHTML = backups.map(b => `
+            <div class="backup-item" data-backup-id="${b.id}">
+                <span class="backup-item-time">
+                    ${formatBackupTime(b.created_at)}
+                    <span class="backup-item-ago">${formatTimeAgo(b.created_at)}</span>
+                </span>
+                <button type="button" class="btn-restore" data-backup-id="${b.id}">恢复</button>
+            </div>
+        `).join('');
+
+        // Bind restore buttons
+        list.querySelectorAll('.btn-restore').forEach(btn => {
+            btn.addEventListener('click', async (e) => {
+                const backupId = parseInt(e.target.dataset.backupId, 10);
+                await restoreFromBackup(backupId);
+            });
+        });
+    } catch (err) {
+        console.error('加载备份列表失败:', err);
+        list.innerHTML = '<p class="backup-empty">加载备份列表失败：' + (err.message || '未知错误') + '</p>';
+    }
+}
+
+async function restoreFromBackup(backupId) {
+    if (!confirm('确定要恢复到该备份吗？\n\n当前数据会先自动备份，然后恢复到选定的备份版本。恢复后页面将自动刷新。')) {
+        return;
+    }
+    try {
+        showToast('正在恢复备份…');
+        const response = await fetchWithTimeout(resolveApiUrl('/api/storage/restore'), {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            credentials: 'same-origin',
+            body: JSON.stringify({ backupId })
+        }, 30000);
+        if (!response.ok) {
+            const errData = await response.json().catch(() => ({}));
+            throw new Error(errData.error || `HTTP ${response.status}`);
+        }
+        const data = await response.json();
+        if (!data.ok) {
+            throw new Error(data.error || '恢复失败');
+        }
+        showToast('恢复成功，即将刷新页面…');
+        setTimeout(() => location.reload(), 1000);
+    } catch (err) {
+        console.error('恢复备份失败:', err);
+        alert('恢复失败：' + (err.message || '未知错误'));
+    }
+}
+
 async function exportDataAsFile() {
     try {
         const exportBtn = els.exportDataBtn;
@@ -8128,6 +8227,13 @@ function setupEventListeners() {
     if (els.exportDataBtn) {
         els.exportDataBtn.addEventListener('click', exportDataAsFile);
     }
+
+    // 备份恢复按钮
+    const loadBackupsBtn = document.getElementById('loadBackupsBtn');
+    if (loadBackupsBtn) {
+        loadBackupsBtn.addEventListener('click', loadBackupList);
+    }
+
     if (els.importDataInput) {
         els.importDataInput.addEventListener('change', (e) => {
             if (e.target.files && e.target.files.length > 0) {
