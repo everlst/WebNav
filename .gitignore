@@ -1,4 +1,14 @@
 **/*.dSYM/
 **/*.exe
 .DS_Store
+data/
+*.db*
+*.sqlite*
+__pycache__/
+*.py[cod]
+.env
+.env.*
+!.env.example
+*.log
+/AGENTS.md
 

@@ -1,167 +1,184 @@
 (function () {
-    const hasNativeStorage =
-        typeof window !== 'undefined' &&
-        window.chrome &&
-        window.chrome.storage &&
-        window.chrome.storage.local &&
-        typeof window.chrome.storage.local.get === 'function';
+    const chromeObj = window.chrome || {};
+    const native = !!(chromeObj.runtime?.id && chromeObj.storage?.local?.get);
+    let csrfToken = '';
+    let session = 0;
+    let callbackError = null;
 
-    if (hasNativeStorage) {
-        return;
+    function normalizeOrigin(input) {
+        if (typeof input !== 'string') return '';
+        const value = input.trim();
+        if (!/^https?:\/\/[^/\\]/i.test(value) || /[\s\\]/.test(value)) return '';
+        try {
+            const url = new URL(value);
+            if (url.username || url.password || !url.hostname) return '';
+            if (location.protocol === 'https:' && url.protocol !== 'https:') return '';
+            return url.origin;
+        } catch (_) {
+            return '';
+        }
     }
 
-    const runtimeState = { lastError: null };
-
-    function clearLastError() {
-        runtimeState.lastError = null;
+    function rememberOrigin(origin) {
+        if (origin) {
+            localStorage.setItem('WebNav_customDomain', origin);
+            localStorage.setItem('WebNav_confirmedOrigin', origin);
+        } else {
+            localStorage.removeItem('WebNav_customDomain');
+            localStorage.removeItem('WebNav_confirmedOrigin');
+        }
     }
 
-    function setLastError(error) {
-        runtimeState.lastError = {
-            message: error?.message || String(error || 'Unknown error')
-        };
+    function loadOrigin() {
+        const origin = normalizeOrigin(localStorage.getItem('WebNav_customDomain'));
+        if (origin && origin !== location.origin && localStorage.getItem('WebNav_confirmedOrigin') !== origin) {
+            const trusted = confirm(`旧版配置将使用 ${origin} 登录并读写书签。确认信任该服务吗？`);
+            rememberOrigin(trusted ? origin : '');
+            if (!trusted) return '';
+        }
+        return origin;
+    }
+
+    const base = loadOrigin();
+
+    function getCsrfToken() {
+        if (!base || base === location.origin) {
+            const cookie = document.cookie.match(/(?:^|;\s*)webnav_csrf=([^;]+)/);
+            if (cookie) return decodeURIComponent(cookie[1]);
+        }
+        return csrfToken;
+    }
+
+    function responseError(status, result) {
+        const message = typeof result?.error === 'string' ? result.error : `HTTP ${status}`;
+        return Object.assign(new Error(message), { status, code: result?.code });
+    }
+
+    async function request(path, options = {}, token = getCsrfToken()) {
+        const generation = session;
+        if (native && !base) throw new Error('本地扩展未配置远程服务');
+        const headers = new Headers(options.headers);
+        if (/^(POST|PUT|DELETE)$/i.test(options.method)) {
+            if (!headers.has('Content-Type')) headers.set('Content-Type', 'application/json');
+            headers.set('X-CSRF-Token', token);
+        }
+        const response = await fetch(base + path, {
+            ...options,
+            headers,
+            credentials: base && base !== location.origin ? 'include' : 'same-origin'
+        });
+        if (path === '/api/auth/logout') return response;
+        if (generation !== session) throw new Error('会话已切换');
+        if (response.status === 401 && !['/api/auth/login', '/api/auth/me', '/api/setup/init'].includes(path)) {
+            window.dispatchEvent(new CustomEvent('webnav:unauthorized'));
+        }
+        if (response.status === 409) {
+            const error = responseError(response.status, await response.json().catch(() => null));
+            if (error.code === 'ACCOUNT_MISMATCH' && generation === session) {
+                window.dispatchEvent(new CustomEvent('webnav:unauthorized', { detail: error }));
+            }
+            throw error;
+        }
+        return response;
+    }
+
+    async function postJson(path, payload, { keepalive = false, expectedUserId = window.webnavApi.userId } = {}) {
+        const body = JSON.stringify({ ...payload, expectedUserId });
+        if (keepalive && new Blob([body]).size > 60 * 1024) {
+            throw new Error('数据超过后台发送上限，请返回页面重试');
+        }
+        const response = await request(path, {
+            method: 'POST',
+            keepalive,
+            body
+        });
+        const result = await response.json().catch(() => null);
+        if (!response.ok || result?.ok !== true) throw responseError(response.status, result);
+        if (!Number.isInteger(result.version)) {
+            throw new Error('服务器未返回有效的存储版本');
+        }
+        return result;
     }
 
     function normalizeKeys(keys) {
-        if (keys === null || keys === undefined) return null;
+        if (keys == null) return null;
         if (Array.isArray(keys)) return keys.map(String);
         if (typeof keys === 'string') return [keys];
         if (typeof keys === 'object') return Object.keys(keys);
         return null;
     }
 
-    /**
-     * 获取 API 基础 URL（读取 appSettings.customDomain）。
-     * 优先从 localStorage 中同步读取（解决启动时 appSettings 尚未加载的问题），
-     * 其次从 window.appSettings 读取。如果都没有则返回空字符串（使用相对路径）。
-     */
-    function getAdapterBaseUrl() {
+    function complete(callback, error, ...args) {
+        if (typeof callback !== 'function') return;
+        const previous = callbackError;
+        callbackError = error;
         try {
-            // 优先从 localStorage 同步读取（解决启动顺序问题）
-            const cached = localStorage.getItem('WebNav_customDomain');
-            if (cached) return cached.replace(/\/+$/, '');
-        } catch (_) {}
-        try {
-            if (typeof window !== 'undefined' && window.appSettings && window.appSettings.customDomain) {
-                return window.appSettings.customDomain.replace(/\/+$/, '');
-            }
-        } catch (_) {}
-        return '';
-    }
-
-    function resolveUrl(path) {
-        const base = getAdapterBaseUrl();
-        if (!base) return path;
-        const normalizedPath = path.startsWith('/') ? path : '/' + path;
-        return base + normalizedPath;
-    }
-
-    async function postJson(url, payload) {
-        const response = await fetch(resolveUrl(url), {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            credentials: 'same-origin',
-            body: JSON.stringify(payload || {})
-        });
-        if (!response.ok) {
-            if (response.status === 401) {
-                // Session expired or not logged in — dispatch event for UI handling
-                window.dispatchEvent(new CustomEvent('webnav:unauthorized'));
-            }
-            const text = await response.text().catch(() => '');
-            let errorMsg = text || `HTTP ${response.status}`;
-            try {
-                const errJson = JSON.parse(text);
-                if (errJson.error) errorMsg = errJson.error;
-            } catch (_) {}
-            throw new Error(errorMsg);
+            callback(...args);
+        } finally {
+            callbackError = previous;
         }
-        return response.json();
     }
 
     function storageArea(area) {
         return {
             get(keys, callback) {
-                const normalizedKeys = normalizeKeys(keys);
-                postJson('/api/storage/get', { area, keys: normalizedKeys })
-                    .then((res) => {
-                        clearLastError();
-                        const items = (res && res.items && typeof res.items === 'object') ? res.items : {};
-                        let output = items;
-                        if (keys && typeof keys === 'object' && !Array.isArray(keys)) {
-                            output = { ...keys, ...items };
+                return postJson('/api/storage/get', { area, keys: normalizeKeys(keys) })
+                    .then(result => {
+                        const items = result.items;
+                        if (!items || typeof items !== 'object' || Array.isArray(items)) {
+                            throw new Error('存储响应无效');
                         }
-                        if (typeof callback === 'function') {
-                            callback(output);
-                        }
+                        const output = keys && typeof keys === 'object' && !Array.isArray(keys)
+                            ? { ...keys, ...items } : items;
+                        return [output, result.version];
                     })
-                    .catch((error) => {
-                        console.error('chrome.storage.' + area + '.get failed:', error);
-                        setLastError(error);
-                        if (typeof callback === 'function') {
-                            // Inject a hidden marker so callers can distinguish
-                            // "no data stored" ({}) from "request failed".
-                            callback({ __storageError: true });
-                        }
-                    });
+                    .then(args => complete(callback, null, ...args),
+                        error => complete(callback, error));
             },
-            set(items, callback) {
-                postJson('/api/storage/set', { area, items: items || {} })
-                    .then(() => {
-                        clearLastError();
-                        if (typeof callback === 'function') {
-                            callback();
-                        }
-                    })
-                    .catch((error) => {
-                        console.error('chrome.storage.' + area + '.set failed:', error);
-                        setLastError(error);
-                        if (typeof callback === 'function') {
-                            callback();
-                        }
-                    });
+            set(items, callback, { expectedVersion, ...options } = {}) {
+                return postJson('/api/storage/set', { area, items, expectedVersion }, options)
+                    .then(result => complete(callback, null, result.version),
+                        error => complete(callback, error));
             },
             remove(keys, callback) {
-                const normalizedKeys = normalizeKeys(keys) || [];
-                postJson('/api/storage/remove', { area, keys: normalizedKeys })
-                    .then(() => {
-                        clearLastError();
-                        if (typeof callback === 'function') {
-                            callback();
-                        }
-                    })
-                    .catch((error) => {
-                        setLastError(error);
-                        if (typeof callback === 'function') {
-                            callback();
-                        }
-                    });
+                return postJson('/api/storage/remove', { area, keys: normalizeKeys(keys) || [] })
+                    .then(result => complete(callback, null, result.version),
+                        error => complete(callback, error));
             }
         };
     }
 
-    const chromeObj = (window.chrome && typeof window.chrome === 'object') ? window.chrome : {};
-    const runtimeObj = (chromeObj.runtime && typeof chromeObj.runtime === 'object') ? chromeObj.runtime : {};
-    const storageObj = (chromeObj.storage && typeof chromeObj.storage === 'object') ? chromeObj.storage : {};
-
-    Object.defineProperty(runtimeObj, 'lastError', {
-        get() {
-            return runtimeState.lastError;
-        },
-        set(value) {
-            runtimeState.lastError = value;
-        },
-        configurable: true
-    });
-
-    if (!storageObj.local) {
-        storageObj.local = storageArea('local');
-    }
-    if (!storageObj.sync) {
-        storageObj.sync = storageArea('sync');
+    const remoteStorage = { local: storageArea('local'), sync: storageArea('sync') };
+    if (!native) {
+        const runtime = chromeObj.runtime || {};
+        Object.defineProperty(runtime, 'lastError', {
+            get: () => callbackError,
+            configurable: true
+        });
+        chromeObj.runtime = runtime;
+        chromeObj.storage = remoteStorage;
+        window.chrome = chromeObj;
     }
 
-    chromeObj.runtime = runtimeObj;
-    chromeObj.storage = storageObj;
-    window.chrome = chromeObj;
+    window.webnavApi = {
+        normalizeOrigin,
+        rememberOrigin,
+        getBaseUrl: () => base,
+        getCsrfToken,
+        setCsrfToken(token) {
+            if (typeof token === 'string') csrfToken = token;
+        },
+        reset() {
+            session++;
+            csrfToken = '';
+        },
+        request,
+        isLocalExtension: () => native && !base,
+        get storage() {
+            return native && !base ? chromeObj.storage.local : remoteStorage.local;
+        },
+        get lastError() {
+            return native && !base ? chromeObj.runtime.lastError : callbackError;
+        }
+    };
 })();

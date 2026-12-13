@@ -39,7 +39,7 @@
                 </div>
                 <ul id="categoryList">
                     <!-- 分类列表将通过 JS 生成 -->
-                    <li class="active" data-cat="default">常用</li>
+                    <li class="active" data-id="default">常用</li>
                 </ul>
                 <button id="addCategoryBtn" class="icon-btn" title="添加分类">+</button>
             </aside>
@@ -57,8 +57,8 @@
                 </div>
             </section>
         </main>
-        <button type="button" id="sidebarBackdrop" class="sidebar-backdrop" aria-label="关闭分类栏"></button>
     </div>
+    <button type="button" id="sidebarBackdrop" class="sidebar-backdrop" aria-label="关闭分类栏"></button>
 
     <!-- 模态框：添加/编辑书签 -->
     <div id="bookmarkModal" class="modal hidden">
@@ -83,7 +83,7 @@
                     <div class="form-group type-section type-link">
                         <label>图标</label>
                         <div class="icon-preview-container">
-                            <img id="iconPreview" src="" alt="预览" class="hidden">
+                            <img id="iconPreview" alt="预览" class="hidden">
                             <div class="icon-options">
                                 <label class="radio-label">
                                     <input type="radio" name="iconType" value="favicon" checked> 自动获取 Favicon
@@ -276,7 +276,7 @@
                 <div class="settings-section">
                     <h4>数据备份与恢复</h4>
                     <div class="backup-restore-card">
-                        <p class="tips" style="margin-bottom: 10px;">每次修改数据时自动创建备份（最多保留 3 份）。若检测到数据异常丢失，系统会自动恢复最近一次备份。也可以手动恢复到任意备份。</p>
+                        <p class="tips" style="margin-bottom: 10px;">系统会在每次修改数据前自动保留最近备份（最多保留 3 份），需要时可在此手动恢复。</p>
                         <div class="backup-actions-row">
                             <button type="button" id="loadBackupsBtn" class="btn-secondary btn-compact">查看可用备份</button>
                         </div>
@@ -361,7 +361,7 @@
                     </div>
                     <div class="form-group">
                         <label for="setupPassword">密码</label>
-                        <input type="password" id="setupPassword" name="password" required autocomplete="new-password" placeholder="请输入密码">
+                        <input type="password" id="setupPassword" name="password" required autocomplete="new-password" placeholder="请输入密码（至少 8 位）">
                     </div>
                     <div class="form-group">
                         <label for="setupPasswordConfirm">确认密码</label>
@@ -377,6 +377,9 @@
                 <p class="setup-subtitle">以下是您的管理面板访问令牌：</p>
                 <div class="token-display">
                     <code id="setupTokenValue"></code>
+                </div>
+                <div class="token-actions">
+                    <button type="button" id="setupCopyTokenBtn" class="btn-secondary">复制令牌</button>
                 </div>
                 <div class="token-warning">
                     <strong>⚠️ 请务必保存此令牌！</strong>
@@ -431,8 +434,12 @@
                         <input type="text" id="profileUsername" required placeholder="新用户名">
                     </div>
                     <div class="form-group">
+                        <label for="profileCurrentPassword">当前密码 (修改密码时必填)</label>
+                        <input type="password" id="profileCurrentPassword" placeholder="修改密码时请输入当前密码" autocomplete="current-password">
+                    </div>
+                    <div class="form-group">
                         <label for="profilePassword">新密码 (留空则不修改)</label>
-                        <input type="password" id="profilePassword" placeholder="输入新密码" autocomplete="new-password">
+                        <input type="password" id="profilePassword" placeholder="输入新密码（至少 8 位）" autocomplete="new-password">
                     </div>
                     <div class="form-group">
                         <label for="profilePasswordConfirm">确认新密码</label>
@@ -440,7 +447,7 @@
                     </div>
                     <div class="form-group">
                         <label class="checkbox-label">
-                            <input type="checkbox" id="profileInvalidateSessions">
+                            <input type="checkbox" id="profileInvalidateSessions" checked>
                             修改密码后使其他设备的登录失效
                         </label>
                     </div>

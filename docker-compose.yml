@@ -3,11 +3,7 @@ services:
     image: evlst/webnav:latest
     container_name: webnav
     ports:
-      - "127.0.0.1:19792:19792"
+      - "19792:19792"
     volumes:
       - ./data:/data
-    security_opt:
-      - no-new-privileges:true
-    cap_drop:
-      - ALL
     restart: always

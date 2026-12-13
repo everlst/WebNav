@@ -48,7 +48,8 @@ MAX_ZIP_TOTAL_BYTES = 100 * 1024 * 1024
 SOCKET_TIMEOUT_SECONDS = 30
 
 SESSION_COOKIE_NAME = "webnav_session"
-SESSION_COOKIE_MAX_AGE = 30 * 86400
+SESSION_COOKIE_MAX_AGE = 365 * 86400
+SESSION_RENEW_INTERVAL = 86400
 CSRF_COOKIE_NAME = "webnav_csrf"
 CSRF_TOKEN = re.compile(r"[A-Za-z0-9_-]{32,128}")
 ADMIN_COOKIE_NAME = "webnav_admin_token"
@@ -282,6 +283,7 @@ class Database:
                     token TEXT PRIMARY KEY,
                     user_id TEXT NOT NULL,
                     created_at INTEGER NOT NULL,
+                    last_active_at INTEGER,
                     FOREIGN KEY (user_id) REFERENCES users(id)
                 );
                 CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);
@@ -343,6 +345,7 @@ class Database:
             # Migrate old storage table (no user_id column) to new schema
             with self._transaction():
                 self._migrate_storage_table()
+                self._migrate_sessions_table()
                 legacy_token = self.get_setting("admin_token")
                 if legacy_token is not None:
                     if legacy_token and not self.get_setting("admin_token_hash"):
@@ -369,6 +372,13 @@ class Database:
                 """
             )
             # Data will be migrated in _finish_storage_migration once admin_id is known
+
+    def _migrate_sessions_table(self) -> None:
+        """Add last_active_at column for sliding session renewal."""
+        columns = {row["name"] for row in self.conn.execute("PRAGMA table_info(sessions)").fetchall()}
+        if "last_active_at" not in columns:
+            self.conn.execute("ALTER TABLE sessions ADD COLUMN last_active_at INTEGER")
+            self.conn.execute("UPDATE sessions SET last_active_at = created_at WHERE last_active_at IS NULL")
 
     def _finish_storage_migration(self, admin_id: str) -> None:
         """Move rows from _storage_old to storage with user_id = admin_id."""
@@ -537,29 +547,41 @@ class Database:
         ts = now_ts()
         with self._transaction():
             self.conn.execute(
-                "INSERT INTO sessions (token, user_id, created_at) VALUES (?, ?, ?)",
-                (token, user_id, ts),
+                "INSERT INTO sessions (token, user_id, created_at, last_active_at) VALUES (?, ?, ?, ?)",
+                (token, user_id, ts, ts),
             )
         return token
 
-    def get_session_user(self, token: str) -> dict[str, Any] | None:
+    def resolve_session(self, token: str) -> tuple[dict[str, Any] | None, bool]:
         with self.lock:
             row = self.conn.execute(
                 """
                 SELECT u.id, u.username, u.original_username, u.role, u.created_at, u.updated_at,
-                       s.created_at AS session_created
+                       COALESCE(s.last_active_at, s.created_at) AS session_active
                 FROM sessions s JOIN users u ON s.user_id = u.id
                 WHERE s.token = ?
                 """,
                 (token,),
             ).fetchone()
             if not row:
-                return None
+                return None, False
             user = dict(row)
-            if user.pop("session_created") + SESSION_COOKIE_MAX_AGE <= now_ts():
+            last_active = user.pop("session_active")
+            ts = now_ts()
+            if last_active + SESSION_COOKIE_MAX_AGE <= ts:
                 self.delete_session(token)
-                return None
-            return user
+                return None, False
+            return user, (ts - last_active >= SESSION_RENEW_INTERVAL)
+
+    def touch_session(self, token: str) -> None:
+        with self._transaction():
+            self.conn.execute(
+                "UPDATE sessions SET last_active_at = ? WHERE token = ?",
+                (now_ts(), token),
+            )
+
+    def get_session_user(self, token: str) -> dict[str, Any] | None:
+        return self.resolve_session(token)[0]
 
     def delete_session(self, token: str) -> None:
         with self._transaction():
@@ -1365,6 +1387,7 @@ class WebNavHandler(BaseHTTPRequestHandler):
             self.close_connection = True
 
     def handle_one_request(self) -> None:
+        self._renewed_session: str | None = None
         try:
             super().handle_one_request()
         except (BrokenPipeError, ConnectionError, ConnectionResetError):
@@ -1547,16 +1570,23 @@ class WebNavHandler(BaseHTTPRequestHandler):
             csrf = secrets.token_urlsafe(32)
         if csrf:
             payload["csrfToken"] = csrf
+        renewed = None if (session or logout) else getattr(self, "_renewed_session", None)
+        cookie_session = session or renewed
+        cookie_csrf = csrf
+        if renewed and not cookie_csrf:
+            existing_csrf = self._cookie(CSRF_COOKIE_NAME) or ""
+            if CSRF_TOKEN.fullmatch(existing_csrf):
+                cookie_csrf = existing_csrf
         data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         try:
             self.send_response(status)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(data)))
             self.send_header("Cache-Control", "no-store")
-            if session or logout:
-                self._set_cookie(SESSION_COOKIE_NAME, session)
-            if csrf or logout:
-                self._set_cookie(CSRF_COOKIE_NAME, csrf)
+            if cookie_session or logout:
+                self._set_cookie(SESSION_COOKIE_NAME, cookie_session)
+            if cookie_csrf or logout:
+                self._set_cookie(CSRF_COOKIE_NAME, cookie_csrf)
             if admin_token or logout:
                 self._set_cookie(ADMIN_COOKIE_NAME, admin_token)
             self.end_headers()
@@ -1610,19 +1640,29 @@ class WebNavHandler(BaseHTTPRequestHandler):
         morsel = cookies.get(name)
         return morsel.value if morsel else None
 
+    def _renew_session(self, token: str) -> None:
+        self.db.touch_session(token)
+        self._renewed_session = token
+
     def _get_current_user(self) -> dict[str, Any] | None:
         token = self._cookie(SESSION_COOKIE_NAME)
         if not token:
             return None
-        return self.db.get_session_user(token)
+        user, needs_renew = self.db.resolve_session(token)
+        if user and needs_renew:
+            self._renew_session(token)
+        return user
 
     def _require_auth(self) -> dict[str, Any] | None:
-        user = self._get_current_user()
+        token = self._cookie(SESSION_COOKIE_NAME)
+        user, needs_renew = self.db.resolve_session(token) if token else (None, False)
         if not user:
             self._send_error_json(HTTPStatus.UNAUTHORIZED, "请先登录")
             return None
         if self.command in ("POST", "PUT", "DELETE"):
             self._require_csrf()
+        if needs_renew and token:
+            self._renew_session(token)
         return user
 
     def _require_csrf(self) -> None:
@@ -1814,6 +1854,11 @@ class WebNavHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(export_bytes)))
         self.send_header("Content-Disposition", "attachment; filename=webnav-export.zip")
         self.send_header("Cache-Control", "no-store")
+        if self._renewed_session:
+            self._set_cookie(SESSION_COOKIE_NAME, self._renewed_session)
+            existing_csrf = self._cookie(CSRF_COOKIE_NAME) or ""
+            if CSRF_TOKEN.fullmatch(existing_csrf):
+                self._set_cookie(CSRF_COOKIE_NAME, existing_csrf)
         self.end_headers()
         self.wfile.write(export_bytes)
 
