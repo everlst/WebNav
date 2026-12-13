@@ -3,7 +3,6 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <meta name="referrer" content="no-referrer">
     <title>WebNav 管理面板</title>
     <style>
         :root {
@@ -72,10 +71,6 @@
         .admin-header-actions button:hover {
             background: var(--bg);
         }
-        .admin-header-actions button:disabled {
-            opacity: 0.55;
-            cursor: not-allowed;
-        }
         .admin-container {
             max-width: 960px;
             margin: 0 auto;
@@ -105,24 +100,20 @@
             font-size: 13px;
             cursor: pointer;
             border: none;
-            transition: background 0.2s, transform 0.1s, opacity 0.2s;
+            transition: background 0.2s, transform 0.1s;
         }
-        .btn:active:not(:disabled) { transform: scale(0.97); }
-        .btn:disabled {
-            opacity: 0.55;
-            cursor: not-allowed;
-        }
+        .btn:active { transform: scale(0.97); }
         .btn-primary { background: var(--primary); color: #fff; }
-        .btn-primary:hover:not(:disabled) { background: var(--primary-hover); }
+        .btn-primary:hover { background: var(--primary-hover); }
         .btn-danger { background: var(--danger); color: #fff; }
-        .btn-danger:hover:not(:disabled) { background: var(--danger-hover); }
+        .btn-danger:hover { background: var(--danger-hover); }
         .btn-sm { padding: 4px 10px; font-size: 12px; }
         .btn-outline {
             background: transparent;
             border: 1px solid var(--border);
             color: var(--text);
         }
-        .btn-outline:hover:not(:disabled) { background: var(--bg); }
+        .btn-outline:hover { background: var(--bg); }
 
         /* Users table */
         .users-table {
@@ -167,10 +158,6 @@
         .original-username {
             font-size: 11px;
             color: var(--text-secondary);
-        }
-        .self-tag {
-            color: var(--text-secondary);
-            font-size: 12px;
         }
         .action-group {
             display: flex;
@@ -255,7 +242,7 @@
             color: var(--text-secondary);
         }
 
-        /* Dialogs */
+        /* Cleanup dialog */
         .dialog-overlay {
             position: fixed;
             inset: 0;
@@ -271,22 +258,11 @@
             padding: 24px;
             width: 400px;
             max-width: 90vw;
-            max-height: calc(100dvh - 32px);
-            overflow-y: auto;
             box-shadow: 0 16px 48px rgba(0,0,0,0.25);
-        }
-        .dialog-card.dialog-card-wide {
-            width: 480px;
         }
         .dialog-card h3 {
             margin-bottom: 16px;
             font-size: 16px;
-        }
-        .dialog-desc {
-            font-size: 13px;
-            color: var(--text-secondary);
-            margin-bottom: 12px;
-            line-height: 1.5;
         }
         .dialog-card .form-field {
             margin-bottom: 16px;
@@ -295,31 +271,6 @@
             display: flex;
             gap: 8px;
             justify-content: flex-end;
-        }
-        .token-box {
-            background: rgba(0,0,0,0.15);
-            border-radius: 8px;
-            padding: 12px 14px;
-            margin-bottom: 12px;
-            word-break: break-all;
-        }
-        .token-code {
-            font-family: 'SF Mono', 'Fira Code', 'Consolas', monospace;
-            font-size: 13px;
-            color: var(--primary);
-            user-select: all;
-        }
-        .token-copy-actions {
-            display: flex;
-            gap: 8px;
-            flex-wrap: wrap;
-            margin-bottom: 16px;
-        }
-        .token-warn-text {
-            font-size: 12px;
-            color: var(--danger);
-            margin-bottom: 16px;
-            line-height: 1.5;
         }
 
         .toast {
@@ -331,9 +282,6 @@
             border-radius: 8px;
             font-size: 13px;
             z-index: 10000;
-            max-width: calc(100vw - 32px);
-            text-align: center;
-            word-break: break-word;
             box-shadow: 0 4px 16px rgba(0,0,0,0.2);
             transition: opacity 0.3s;
         }
@@ -345,16 +293,6 @@
             text-align: center;
             color: var(--text-secondary);
             font-size: 14px;
-        }
-        .error-state {
-            padding: 32px 20px;
-            text-align: center;
-            color: var(--danger);
-            font-size: 13px;
-            display: flex;
-            flex-direction: column;
-            align-items: center;
-            gap: 10px;
         }
 
         /* Password reset dialog */
@@ -377,7 +315,7 @@
         <h1>WebNav 管理面板</h1>
         <div class="admin-header-actions">
             <a href="/">← 返回首页</a>
-            <button type="button" id="logoutBtn">退出登录</button>
+            <button id="logoutBtn">退出登录</button>
         </div>
     </div>
 
@@ -405,21 +343,21 @@
             </div>
             <div class="create-user-form" id="createUserForm">
                 <div class="form-field">
-                    <label for="newUsername">用户名</label>
-                    <input type="text" id="newUsername" maxlength="64" autocomplete="off" placeholder="新用户名">
+                    <label>用户名</label>
+                    <input type="text" id="newUsername" placeholder="新用户名">
                 </div>
                 <div class="form-field">
-                    <label for="newPassword">密码</label>
-                    <input type="password" id="newPassword" autocomplete="new-password" placeholder="至少 8 位密码">
+                    <label>密码</label>
+                    <input type="password" id="newPassword" placeholder="密码">
                 </div>
                 <div class="form-field">
-                    <label for="newRole">角色</label>
+                    <label>角色</label>
                     <select id="newRole">
                         <option value="user">普通用户</option>
                         <option value="admin">管理员</option>
                     </select>
                 </div>
-                <button type="button" class="btn btn-primary" id="createUserBtn">创建用户</button>
+                <button class="btn btn-primary" id="createUserBtn">创建用户</button>
             </div>
         </div>
 
@@ -427,15 +365,15 @@
         <div class="admin-section">
             <div class="admin-section-header">
                 <h2>审计日志</h2>
-                <button type="button" class="btn btn-outline btn-sm" id="cleanupLogsBtn">导出并清理旧日志</button>
+                <button class="btn btn-outline btn-sm" id="cleanupLogsBtn">导出并清理旧日志</button>
             </div>
             <div id="logsContainer">
                 <div class="empty-state">加载中...</div>
             </div>
             <div class="pagination" id="logsPagination" style="display:none;">
-                <button type="button" class="btn btn-outline btn-sm" id="logsPrevBtn" disabled>上一页</button>
+                <button class="btn btn-outline btn-sm" id="logsPrevBtn" disabled>上一页</button>
                 <span id="logsPageInfo">第 1 页</span>
-                <button type="button" class="btn btn-outline btn-sm" id="logsNextBtn" disabled>下一页</button>
+                <button class="btn btn-outline btn-sm" id="logsNextBtn" disabled>下一页</button>
             </div>
         </div>
 
@@ -446,9 +384,9 @@
             </div>
             <div style="padding: 20px;">
                 <p style="font-size: 13px; color: var(--text-secondary); margin-bottom: 16px;">
-                    管理令牌用于访问管理面板。重新生成后，旧令牌将立即失效，当前会话会自动切换为新令牌。
+                    管理令牌用于访问管理面板。重新生成后，旧令牌将立即失效，您需要使用新令牌重新访问。
                 </p>
-                <button type="button" class="btn btn-danger" id="regenerateTokenBtn">重新生成管理令牌</button>
+                <button class="btn btn-danger" id="regenerateTokenBtn">重新生成管理令牌</button>
             </div>
         </div>
     </div>
@@ -459,222 +397,55 @@
     (function() {
         'use strict';
 
-        const USERNAME_RE = /^[A-Za-z0-9_\-\u4e00-\u9fff.]+$/;
-        const MIN_PASSWORD_LENGTH = 8;
+        const ADMIN_TOKEN = new URLSearchParams(location.search).get('token') || '';
 
-        // 读取地址栏初始 token 存入闭包，立即清除 URL Query 中的明文令牌
-        const initialParams = new URLSearchParams(location.search);
-        let adminToken = initialParams.get('token') || '';
-        if (initialParams.has('token')) {
-            try {
-                history.replaceState(null, '', '/admin');
-            } catch (_) {}
-        }
-
-        let fallbackCsrfToken = '';
-        let currentAdmin = null;
-        let usersById = new Map();
-        let logsPage = 1;
-        const logsPageSize = 30;
-        let logsTotal = 0;
-        let logsHasLoaded = false;
-        let usersRequestSeq = 0;
-        let logsRequestSeq = 0;
-        let baseEventsBound = false;
-        let adminEventsBound = false;
-        const inFlightLocks = new Set();
-
-        function getCsrfToken() {
-            const cookies = document.cookie ? document.cookie.split(';') : [];
-            for (const part of cookies) {
-                const idx = part.indexOf('=');
-                if (idx === -1) continue;
-                const name = part.slice(0, idx).trim();
-                if (name === 'webnav_csrf') {
-                    const value = part.slice(idx + 1).trim();
-                    try {
-                        return decodeURIComponent(value);
-                    } catch (_) {
-                        return value;
-                    }
-                }
-            }
-            return fallbackCsrfToken;
-        }
-
-        function validateUsername(raw) {
-            const username = String(raw || '').trim();
-            if (!username) {
-                return { ok: false, error: '用户名不能为空' };
-            }
-            if (username.length > 64 || !USERNAME_RE.test(username)) {
-                return { ok: false, error: '用户名仅支持 1-64 位字母、数字、中文、点、下划线和短横线' };
-            }
-            return { ok: true, value: username };
-        }
-
-        function validatePassword(raw) {
-            const password = typeof raw === 'string' ? raw : '';
-            if (!password || !password.trim()) {
-                return { ok: false, error: '密码不能为空或纯空白字符' };
-            }
-            if (Array.from(password).length < MIN_PASSWORD_LENGTH) {
-                return { ok: false, error: `密码长度至少为 ${MIN_PASSWORD_LENGTH} 位` };
-            }
-            return { ok: true, value: password };
-        }
-
-        function parseStrictPositiveInt(inputEl) {
-            if (inputEl && inputEl.validity && inputEl.validity.badInput) {
-                return { ok: false, error: '请输入有效的正整数天数' };
-            }
-            const raw = String(inputEl ? inputEl.value : '').trim();
-            if (!/^\d+$/.test(raw)) {
-                return { ok: false, error: '请输入有效的正整数天数' };
-            }
-            const days = Number(raw);
-            if (days < 1) {
-                return { ok: false, error: '天数必须为大于 0 的整数' };
-            }
-            if (!Number.isSafeInteger(days) || days > 1e9) {
-                return { ok: false, error: '天数不能超过 1000000000 天' };
-            }
-            return { ok: true, value: days };
-        }
-
-        async function parseResponseJsonSafe(resp) {
-            let text = '';
-            try {
-                text = await resp.text();
-            } catch (_) {
-                return { parsed: null, parseError: true };
-            }
-            if (!text) return { parsed: null, parseError: false };
-            try {
-                return { parsed: JSON.parse(text), parseError: false };
-            } catch (_) {
-                return { parsed: null, parseError: true };
-            }
+        function appendToken(url) {
+            if (!ADMIN_TOKEN || !url.startsWith('/api/admin/')) return url;
+            const sep = url.includes('?') ? '&' : '?';
+            return url + sep + 'token=' + encodeURIComponent(ADMIN_TOKEN);
         }
 
         const API = {
             async fetch(url, options = {}) {
-                const method = (options.method || 'GET').toUpperCase();
-                const headers = new Headers(options.headers || {});
-                if (url.startsWith('/api/admin/') && adminToken) {
-                    headers.set('X-Admin-Token', adminToken);
-                }
-                if (method === 'POST' || method === 'PUT' || method === 'DELETE') {
-                    const csrf = getCsrfToken();
-                    if (csrf) {
-                        headers.set('X-CSRF-Token', csrf);
-                    }
-                }
-                return fetch(url, {
-                    credentials: 'same-origin',
-                    ...options,
-                    method,
-                    headers
-                });
+                const resp = await fetch(appendToken(url), { credentials: 'same-origin', ...options });
+                return resp;
             },
-            async requestJSON(url, options = {}) {
-                let resp;
-                try {
-                    resp = await this.fetch(url, options);
-                } catch (_) {
-                    return {
-                        ok: false,
-                        status: 0,
-                        isNetworkError: true,
-                        data: null,
-                        error: '网络请求失败，请检查网络连接'
-                    };
-                }
-
-                if (resp.status === 401) {
-                    location.href = '/';
-                    return {
-                        ok: false,
-                        status: 401,
-                        unauthorized: true,
-                        data: null,
-                        error: '未登录或会话已过期'
-                    };
-                }
-
-                const { parsed, parseError } = await parseResponseJsonSafe(resp);
-
-                if (resp.status === 403) {
-                    const msg = (parsed && typeof parsed.error === 'string' && parsed.error)
-                        ? parsed.error
-                        : '无权限访问或管理令牌无效';
-                    return {
-                        ok: false,
-                        status: 403,
-                        forbidden: true,
-                        data: parsed,
-                        error: msg
-                    };
-                }
-
-                if (!resp.ok) {
-                    const msg = (parsed && typeof parsed.error === 'string' && parsed.error)
-                        ? parsed.error
-                        : `服务器异常响应 (HTTP ${resp.status})`;
-                    return {
-                        ok: false,
-                        status: resp.status,
-                        data: parsed,
-                        error: msg
-                    };
-                }
-
-                if (parseError || !parsed || typeof parsed !== 'object') {
-                    return {
-                        ok: false,
-                        status: resp.status,
-                        data: null,
-                        error: `服务器返回了无效的数据格式 (HTTP ${resp.status})`
-                    };
-                }
-
-                if (parsed.ok === false) {
-                    return {
-                        ok: false,
-                        status: resp.status,
-                        data: parsed,
-                        error: parsed.error || '操作失败'
-                    };
-                }
-
-                return {
-                    ok: true,
-                    status: resp.status,
-                    data: parsed,
-                    error: ''
-                };
+            async getJSON(url) {
+                const resp = await this.fetch(url);
+                if (resp.status === 401) { location.href = '/'; return null; }
+                if (resp.status === 403) { showToast('无权限访问', 'error'); return null; }
+                if (!resp.ok) { const d = await resp.json().catch(() => ({})); throw new Error(d.error || `HTTP ${resp.status}`); }
+                return resp.json();
             },
-            getJSON(url) {
-                return this.requestJSON(url, { method: 'GET' });
-            },
-            postJSON(url, body) {
-                return this.requestJSON(url, {
+            async postJSON(url, body) {
+                const resp = await this.fetch(url, {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify(body ?? {})
+                    body: JSON.stringify(body)
                 });
+                if (resp.status === 401) { location.href = '/'; return null; }
+                return resp;
             },
-            putJSON(url, body) {
-                return this.requestJSON(url, {
+            async putJSON(url, body) {
+                const resp = await this.fetch(url, {
                     method: 'PUT',
                     headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify(body ?? {})
+                    body: JSON.stringify(body)
                 });
+                if (resp.status === 401) { location.href = '/'; return null; }
+                return resp;
             },
-            delete(url) {
-                return this.requestJSON(url, { method: 'DELETE' });
+            async delete(url) {
+                const resp = await this.fetch(url, { method: 'DELETE' });
+                if (resp.status === 401) { location.href = '/'; return null; }
+                return resp;
             }
         };
+
+        let currentAdmin = null;
+        let logsPage = 1;
+        const logsPageSize = 30;
+        let logsTotal = 0;
 
         // ---- Toast ----
         function showToast(msg, type = 'success') {
@@ -684,805 +455,326 @@
             el.className = `toast ${type}`;
             el.textContent = msg;
             document.body.appendChild(el);
-            setTimeout(() => {
-                el.style.opacity = '0';
-                setTimeout(() => el.remove(), 300);
-            }, 3000);
-        }
-
-        // ---- Safe Clipboard ----
-        async function copyTextSafe(text, successMsg) {
-            let copied = false;
-            if (navigator.clipboard && window.isSecureContext && typeof navigator.clipboard.writeText === 'function') {
-                try {
-                    await navigator.clipboard.writeText(text);
-                    copied = true;
-                } catch (_) {
-                    copied = false;
-                }
-            }
-            if (!copied) {
-                const ta = document.createElement('textarea');
-                ta.value = text;
-                ta.setAttribute('readonly', '');
-                ta.style.position = 'fixed';
-                ta.style.top = '-9999px';
-                ta.style.left = '-9999px';
-                ta.style.opacity = '0';
-                document.body.appendChild(ta);
-                try {
-                    ta.focus();
-                    ta.select();
-                    ta.setSelectionRange(0, text.length);
-                    copied = document.execCommand('copy');
-                } catch (_) {
-                    copied = false;
-                } finally {
-                    ta.remove();
-                }
-            }
-            if (copied) {
-                showToast(successMsg || '已复制到剪贴板', 'success');
-            } else {
-                showToast('复制失败，请手动选中文本复制', 'error');
-            }
-            return copied;
-        }
-
-        // ---- Action Lock ----
-        async function runWithLock(lockKey, triggerBtn, task) {
-            if (inFlightLocks.has(lockKey)) return;
-            inFlightLocks.add(lockKey);
-            if (triggerBtn) triggerBtn.disabled = true;
-            try {
-                return await task();
-            } finally {
-                inFlightLocks.delete(lockKey);
-                if (triggerBtn && triggerBtn.isConnected) {
-                    triggerBtn.disabled = false;
-                }
-            }
-        }
-
-        function removeDialogsByType(dialogType) {
-            document.querySelectorAll(`.dialog-overlay[data-dialog-type="${dialogType}"]`).forEach(el => el.remove());
-        }
-
-        function formatLoadError(res, subject) {
-            if (res.forbidden) {
-                return `${subject}失败：${res.error}（403）`;
-            }
-            if (res.isNetworkError) {
-                return `${subject}失败：网络连接异常，请检查网络后重试`;
-            }
-            return `${subject}失败：${res.error || '未知错误'}`;
-        }
-
-        function createErrorStateNode(message, onRetry) {
-            const box = document.createElement('div');
-            box.className = 'error-state';
-
-            const msgEl = document.createElement('p');
-            msgEl.textContent = message;
-            box.appendChild(msgEl);
-
-            if (typeof onRetry === 'function') {
-                const retryBtn = document.createElement('button');
-                retryBtn.type = 'button';
-                retryBtn.className = 'btn btn-outline btn-sm';
-                retryBtn.textContent = '重试';
-                retryBtn.addEventListener('click', onRetry);
-                box.appendChild(retryBtn);
-            }
-            return box;
-        }
-
-        // ---- Base Events (always bound first) ----
-        function setupBaseEvents() {
-            if (baseEventsBound) return;
-            baseEventsBound = true;
-            const logoutBtn = document.getElementById('logoutBtn');
-            logoutBtn.addEventListener('click', () => {
-                runWithLock('logout', logoutBtn, async () => {
-                    const res = await API.postJSON('/api/auth/logout', {});
-                    if (res.unauthorized || res.ok) {
-                        location.href = '/';
-                    } else {
-                        showToast(res.error || '退出登录失败', 'error');
-                    }
-                });
-            });
+            setTimeout(() => { el.style.opacity = '0'; setTimeout(() => el.remove(), 300); }, 3000);
         }
 
         // ---- Init ----
         async function init() {
-            setupBaseEvents();
-            const res = await API.getJSON('/api/auth/me');
-            if (res.unauthorized) return;
-
-            const container = document.querySelector('.admin-container');
-            if (!res.ok) {
-                container.replaceChildren(createErrorStateNode(formatLoadError(res, '验证身份'), () => {
-                    location.reload();
-                }));
-                return;
-            }
-
-            const data = res.data;
-            if (data.csrfToken) {
-                fallbackCsrfToken = data.csrfToken;
-            }
-            if (!data.user) {
-                location.href = '/';
-                return;
-            }
-
+            const data = await API.getJSON('/api/auth/me');
+            if (!data || !data.ok) { location.href = '/'; return; }
             currentAdmin = data.user;
             if (currentAdmin.role !== 'admin') {
-                const empty = document.createElement('div');
-                empty.className = 'empty-state';
-                empty.appendChild(document.createTextNode('您没有管理员权限。'));
-                const homeLink = document.createElement('a');
-                homeLink.href = '/';
-                homeLink.textContent = '返回首页';
-                empty.appendChild(homeLink);
-                container.replaceChildren(empty);
+                document.querySelector('.admin-container').innerHTML = '<div class="empty-state">您没有管理员权限。<a href="/">返回首页</a></div>';
                 return;
             }
-
-            setupAdminEvents();
-            await Promise.allSettled([loadUsers(), loadLogs(1)]);
+            await Promise.all([loadUsers(), loadLogs()]);
+            setupEvents();
         }
 
         // ---- Users ----
-        function renderUsersMessageRow(node) {
-            const tbody = document.getElementById('usersTableBody');
-            const tr = document.createElement('tr');
-            const td = document.createElement('td');
-            td.colSpan = 4;
-            if (typeof node === 'string') {
-                td.className = 'empty-state';
-                td.textContent = node;
-            } else {
-                td.appendChild(node);
-            }
-            tr.appendChild(td);
-            tbody.replaceChildren(tr);
-        }
-
-        function createActionButton(text, className, action, userId) {
-            const btn = document.createElement('button');
-            btn.type = 'button';
-            btn.className = className;
-            btn.textContent = text;
-            btn.dataset.action = action;
-            btn.dataset.userId = String(userId);
-            return btn;
-        }
-
         async function loadUsers() {
-            const reqId = ++usersRequestSeq;
-            const countEl = document.getElementById('userCount');
-            const res = await API.getJSON('/api/admin/users');
-            if (reqId !== usersRequestSeq || res.unauthorized) return;
-            if (!res.ok) {
-                const msg = formatLoadError(res, '加载用户列表');
-                countEl.textContent = '';
-                renderUsersMessageRow(createErrorStateNode(msg, () => {
-                    renderUsersMessageRow('加载中...');
-                    loadUsers();
-                }));
-                return;
-            }
-
-            const users = Array.isArray(res.data.users) ? res.data.users : [];
-            usersById = new Map();
-            users.forEach(u => {
-                if (u && u.id != null) {
-                    usersById.set(String(u.id), u);
-                }
-            });
-
-            countEl.textContent = `共 ${users.length} 个用户`;
-            if (users.length === 0) {
-                renderUsersMessageRow('暂无用户');
-                return;
-            }
-
+            const data = await API.getJSON('/api/admin/users');
+            if (!data) return;
+            const users = data.users || [];
+            document.getElementById('userCount').textContent = `共 ${users.length} 个用户`;
             const tbody = document.getElementById('usersTableBody');
-            const frag = document.createDocumentFragment();
-            for (const u of users) {
-                const isSelf = currentAdmin && u.id === currentAdmin.id;
+            if (users.length === 0) {
+                tbody.innerHTML = '<tr><td colspan="4" class="empty-state">暂无用户</td></tr>';
+                return;
+            }
+            tbody.innerHTML = users.map(u => {
+                const isSelf = u.id === currentAdmin.id;
                 const isAdmin = u.role === 'admin';
                 const nameChanged = u.username !== u.original_username;
-                const createdTs = Number(u.created_at);
-                const createdText = Number.isFinite(createdTs) && createdTs > 0
-                    ? new Date(createdTs * 1000).toLocaleDateString('zh-CN')
-                    : '-';
-
-                const tr = document.createElement('tr');
-
-                // 用户名列
-                const tdName = document.createElement('td');
-                const nameInfo = document.createElement('div');
-                nameInfo.className = 'username-info';
-                const nameSpan = document.createElement('span');
-                nameSpan.textContent = u.username || '';
-                nameInfo.appendChild(nameSpan);
-                if (nameChanged && u.original_username) {
-                    const origSpan = document.createElement('span');
-                    origSpan.className = 'original-username';
-                    origSpan.textContent = `原始: ${u.original_username}`;
-                    nameInfo.appendChild(origSpan);
-                }
-                tdName.appendChild(nameInfo);
-                tr.appendChild(tdName);
-
-                // 角色列
-                const tdRole = document.createElement('td');
-                const roleBadge = document.createElement('span');
-                roleBadge.className = `role-badge ${isAdmin ? 'admin' : 'user'}`;
-                roleBadge.textContent = isAdmin ? '管理员' : '用户';
-                tdRole.appendChild(roleBadge);
-                tr.appendChild(tdRole);
-
-                // 创建时间列
-                const tdCreated = document.createElement('td');
-                tdCreated.textContent = createdText;
-                tr.appendChild(tdCreated);
-
-                // 操作列
-                const tdActions = document.createElement('td');
-                const actionGroup = document.createElement('div');
-                actionGroup.className = 'action-group';
-                if (isSelf) {
-                    const selfTag = document.createElement('span');
-                    selfTag.className = 'self-tag';
-                    selfTag.textContent = '(当前用户)';
-                    actionGroup.appendChild(selfTag);
-                } else if (isAdmin) {
-                    // 仅允许对其他管理员降级，不渲染重置密码按钮
-                    actionGroup.appendChild(createActionButton('降级为用户', 'btn btn-outline btn-sm', 'demote', u.id));
+                const created = new Date(u.created_at * 1000).toLocaleDateString('zh-CN');
+                let actions = '';
+                if (!isSelf) {
+                    if (isAdmin) {
+                        actions += `<button class="btn btn-outline btn-sm" onclick="adminAction('demote','${u.id}','${esc(u.username)}')">降级为用户</button>`;
+                    } else {
+                        actions += `<button class="btn btn-outline btn-sm" onclick="adminAction('promote','${u.id}','${esc(u.username)}')">升级为管理员</button>`;
+                        actions += `<button class="btn btn-danger btn-sm" onclick="adminAction('delete','${u.id}','${esc(u.username)}')">删除</button>`;
+                    }
+                    actions += `<button class="btn btn-outline btn-sm" onclick="adminAction('resetpw','${u.id}','${esc(u.username)}')">重置密码</button>`;
                 } else {
-                    actionGroup.appendChild(createActionButton('升级为管理员', 'btn btn-outline btn-sm', 'promote', u.id));
-                    actionGroup.appendChild(createActionButton('删除', 'btn btn-danger btn-sm', 'delete', u.id));
-                    actionGroup.appendChild(createActionButton('重置密码', 'btn btn-outline btn-sm', 'resetpw', u.id));
+                    actions = '<span style="color:var(--text-secondary);font-size:12px;">(当前用户)</span>';
                 }
-                tdActions.appendChild(actionGroup);
-                tr.appendChild(tdActions);
-
-                frag.appendChild(tr);
-            }
-
-            tbody.replaceChildren(frag);
+                return `<tr>
+                    <td><div class="username-info"><span>${esc(u.username)}</span>${nameChanged ? `<span class="original-username">原始: ${esc(u.original_username)}</span>` : ''}</div></td>
+                    <td><span class="role-badge ${u.role}">${u.role === 'admin' ? '管理员' : '用户'}</span></td>
+                    <td>${created}</td>
+                    <td><div class="action-group">${actions}</div></td>
+                </tr>`;
+            }).join('');
         }
 
-        // ---- User Row Actions (event delegation) ----
-        async function handleUserAction(action, user, triggerBtn) {
-            const userId = String(user.id);
-            const username = user.username || '';
+        function esc(s) {
+            const el = document.createElement('span');
+            el.textContent = s;
+            return el.innerHTML;
+        }
 
-            if (action === 'resetpw') {
-                if (user.role === 'admin') {
-                    showToast('不能重置其他管理员的密码', 'error');
-                    return;
-                }
-                showResetPasswordDialog(userId, username);
-                return;
-            }
-
+        // ---- Admin Actions ----
+        window.adminAction = async function(action, userId, username) {
             if (action === 'delete') {
                 if (!confirm(`确定删除用户 "${username}"？其书签数据将被清除且无法恢复。`)) return;
-                await runWithLock(`user:${userId}`, triggerBtn, async () => {
-                    const res = await API.delete(`/api/admin/users/${encodeURIComponent(userId)}`);
-                    if (res.unauthorized) return;
-                    if (res.ok) {
-                        showToast(`用户 ${username} 已删除`);
-                        loadUsers();
-                        loadLogs(1);
-                    } else {
-                        showToast(res.error || '删除失败', 'error');
-                    }
-                });
+                const resp = await API.delete(`/api/admin/users/${userId}`);
+                if (!resp) return;
+                const d = await resp.json();
+                if (d.ok) { showToast(`用户 ${username} 已删除`); loadUsers(); loadLogs(); }
+                else showToast(d.error || '删除失败', 'error');
             } else if (action === 'promote') {
                 if (!confirm(`确定将 "${username}" 升级为管理员？`)) return;
-                await runWithLock(`user:${userId}`, triggerBtn, async () => {
-                    const res = await API.putJSON(`/api/admin/users/${encodeURIComponent(userId)}/role`, { role: 'admin' });
-                    if (res.unauthorized) return;
-                    if (res.ok) {
-                        showToast(`${username} 已升级为管理员`);
-                        loadUsers();
-                        loadLogs(1);
-                    } else {
-                        showToast(res.error || '操作失败', 'error');
-                    }
-                });
+                const resp = await API.putJSON(`/api/admin/users/${userId}/role`, { role: 'admin' });
+                if (!resp) return;
+                const d = await resp.json();
+                if (d.ok) { showToast(`${username} 已升级为管理员`); loadUsers(); loadLogs(); }
+                else showToast(d.error || '操作失败', 'error');
             } else if (action === 'demote') {
                 if (!confirm(`确定将 "${username}" 降级为普通用户？`)) return;
-                await runWithLock(`user:${userId}`, triggerBtn, async () => {
-                    const res = await API.putJSON(`/api/admin/users/${encodeURIComponent(userId)}/role`, { role: 'user' });
-                    if (res.unauthorized) return;
-                    if (res.ok) {
-                        showToast(`${username} 已降级为普通用户`);
-                        loadUsers();
-                        loadLogs(1);
-                    } else {
-                        showToast(res.error || '操作失败', 'error');
-                    }
-                });
+                const resp = await API.putJSON(`/api/admin/users/${userId}/role`, { role: 'user' });
+                if (!resp) return;
+                const d = await resp.json();
+                if (d.ok) { showToast(`${username} 已降级为普通用户`); loadUsers(); loadLogs(); }
+                else showToast(d.error || '操作失败', 'error');
+            } else if (action === 'resetpw') {
+                showResetPasswordDialog(userId, username);
             }
-        }
+        };
 
         function showResetPasswordDialog(userId, username) {
-            removeDialogsByType('reset-password');
-
             const overlay = document.createElement('div');
             overlay.className = 'dialog-overlay';
-            overlay.dataset.dialogType = 'reset-password';
-
-            const card = document.createElement('div');
-            card.className = 'dialog-card';
-
-            const title = document.createElement('h3');
-            title.textContent = `重置密码 — ${username}`;
-            card.appendChild(title);
-
-            const field = document.createElement('div');
-            field.className = 'form-field';
-            const label = document.createElement('label');
-            label.textContent = '新密码';
-            const input = document.createElement('input');
-            input.type = 'password';
-            input.autocomplete = 'new-password';
-            input.placeholder = '输入新密码（至少 8 位）';
-            field.appendChild(label);
-            field.appendChild(input);
-            card.appendChild(field);
-
-            const actions = document.createElement('div');
-            actions.className = 'dialog-actions';
-
-            const cancelBtn = document.createElement('button');
-            cancelBtn.type = 'button';
-            cancelBtn.className = 'btn btn-outline';
-            cancelBtn.textContent = '取消';
-
-            const confirmBtn = document.createElement('button');
-            confirmBtn.type = 'button';
-            confirmBtn.className = 'btn btn-primary';
-            confirmBtn.textContent = '确认重置';
-
-            actions.appendChild(cancelBtn);
-            actions.appendChild(confirmBtn);
-            card.appendChild(actions);
-            overlay.appendChild(card);
+            overlay.innerHTML = `
+                <div class="dialog-card">
+                    <h3>重置密码 — ${esc(username)}</h3>
+                    <div class="form-field">
+                        <label>新密码</label>
+                        <input type="password" id="resetPwInput" placeholder="输入新密码">
+                    </div>
+                    <div class="dialog-actions">
+                        <button class="btn btn-outline" id="resetPwCancel">取消</button>
+                        <button class="btn btn-primary" id="resetPwConfirm">确认重置</button>
+                    </div>
+                </div>
+            `;
             document.body.appendChild(overlay);
-
+            const input = document.getElementById('resetPwInput');
             input.focus();
-            cancelBtn.addEventListener('click', () => overlay.remove());
-            overlay.addEventListener('click', (e) => {
-                if (e.target === overlay) overlay.remove();
-            });
-
-            const submitReset = async () => {
-                const pwCheck = validatePassword(input.value);
-                if (!pwCheck.ok) {
-                    showToast(pwCheck.error, 'error');
-                    input.focus();
-                    return;
-                }
-                await runWithLock(`resetpw:${userId}`, confirmBtn, async () => {
-                    const res = await API.putJSON(`/api/admin/users/${encodeURIComponent(userId)}`, {
-                        password: pwCheck.value
-                    });
-                    if (res.unauthorized) return;
-                    if (res.ok) {
-                        showToast(`${username} 密码已重置`);
-                        overlay.remove();
-                        loadLogs(1);
-                    } else {
-                        showToast(res.error || '重置失败', 'error');
-                    }
-                });
+            document.getElementById('resetPwCancel').onclick = () => overlay.remove();
+            overlay.onclick = (e) => { if (e.target === overlay) overlay.remove(); };
+            document.getElementById('resetPwConfirm').onclick = async () => {
+                const pw = input.value.trim();
+                if (!pw) { showToast('密码不能为空', 'error'); return; }
+                const resp = await API.putJSON(`/api/admin/users/${userId}`, { password: pw });
+                if (!resp) return;
+                const d = await resp.json();
+                if (d.ok) { showToast(`${username} 密码已重置`); overlay.remove(); loadLogs(); }
+                else showToast(d.error || '重置失败', 'error');
             };
-
-            confirmBtn.addEventListener('click', submitReset);
-            input.addEventListener('keydown', (e) => {
-                if (e.key === 'Enter') {
-                    e.preventDefault();
-                    submitReset();
-                }
-            });
         }
 
         // ---- Create User ----
         async function createUser() {
-            const usernameEl = document.getElementById('newUsername');
-            const passwordEl = document.getElementById('newPassword');
-            const roleEl = document.getElementById('newRole');
-            const submitBtn = document.getElementById('createUserBtn');
-
-            const userCheck = validateUsername(usernameEl.value);
-            if (!userCheck.ok) {
-                showToast(userCheck.error, 'error');
-                usernameEl.focus();
-                return;
+            const username = document.getElementById('newUsername').value.trim();
+            const password = document.getElementById('newPassword').value;
+            const role = document.getElementById('newRole').value;
+            if (!username || !password) { showToast('用户名和密码不能为空', 'error'); return; }
+            const resp = await API.postJSON('/api/admin/users', { username, password, role });
+            if (!resp) return;
+            const d = await resp.json();
+            if (d.ok) {
+                showToast(`用户 ${username} 已创建`);
+                document.getElementById('newUsername').value = '';
+                document.getElementById('newPassword').value = '';
+                loadUsers();
+                loadLogs();
+            } else {
+                showToast(d.error || '创建失败', 'error');
             }
-
-            const pwCheck = validatePassword(passwordEl.value);
-            if (!pwCheck.ok) {
-                showToast(pwCheck.error, 'error');
-                passwordEl.focus();
-                return;
-            }
-
-            const role = roleEl.value === 'admin' ? 'admin' : 'user';
-
-            await runWithLock('create-user', submitBtn, async () => {
-                const res = await API.postJSON('/api/admin/users', {
-                    username: userCheck.value,
-                    password: pwCheck.value,
-                    role
-                });
-                if (res.unauthorized) return;
-                if (res.ok) {
-                    showToast(`用户 ${userCheck.value} 已创建`);
-                    usernameEl.value = '';
-                    passwordEl.value = '';
-                    loadUsers();
-                    loadLogs(1);
-                } else {
-                    showToast(res.error || '创建失败', 'error');
-                }
-            });
         }
 
         // ---- Logs ----
-        const LOG_ACTION_LABELS = {
-            init_admin: '初始化管理员',
-            create_user: '创建用户',
-            delete_user: '删除用户',
-            role_change: '角色变更',
-            reset_password: '重置密码',
-            cleanup_logs: '清理日志',
-            regenerate_token: '重新生成令牌'
-        };
-
-        function updateLogsPaginationUI() {
-            const totalPages = Math.max(1, Math.ceil(logsTotal / logsPageSize));
-            document.getElementById('logsPagination').style.display = logsHasLoaded && logsTotal > logsPageSize ? '' : 'none';
-            document.getElementById('logsPageInfo').textContent = `第 ${logsPage} / ${totalPages} 页（共 ${logsTotal} 条）`;
-            document.getElementById('logsPrevBtn').disabled = !logsHasLoaded || logsPage <= 1;
-            document.getElementById('logsNextBtn').disabled = !logsHasLoaded || logsPage >= totalPages;
-        }
-
-        function renderLogsEmptyState(text) {
-            const el = document.createElement('div');
-            el.className = 'empty-state';
-            el.textContent = text;
-            document.getElementById('logsContainer').replaceChildren(el);
-        }
-
-        function formatLogDetail(log) {
-            const parts = [];
-            if (log.admin_username) parts.push(String(log.admin_username));
-            if (log.target_username) parts.push(`→ ${log.target_username}`);
-
-            let detail = '';
-            if (log.detail) {
-                try {
-                    const parsed = JSON.parse(log.detail);
-                    if (parsed && typeof parsed === 'object') {
-                        if (log.action === 'role_change') {
-                            detail = `${parsed.old_role || ''} → ${parsed.new_role || ''}`;
-                        } else if (log.action === 'cleanup_logs') {
-                            detail = `删除 ${parsed.deleted ?? 0} 条`;
-                        } else if (parsed.role) {
-                            detail = `角色: ${parsed.role}`;
-                        }
-                    }
-                } catch (_) {
-                    detail = String(log.detail);
-                }
-            }
-            if (detail) parts.push(detail);
-            if (log.ip) parts.push(`[${log.ip}]`);
-            return parts.join(' ');
-        }
-
-        async function loadLogs(targetPage = logsPage) {
-            const requestedPage = Math.max(1, Number(targetPage) || 1);
-            const reqId = ++logsRequestSeq;
+        async function loadLogs() {
+            const data = await API.getJSON(`/api/admin/logs?page=${logsPage}&pageSize=${logsPageSize}`);
+            if (!data) return;
+            const logs = data.logs || [];
+            logsTotal = data.total || 0;
             const container = document.getElementById('logsContainer');
-
-            document.getElementById('logsPrevBtn').disabled = true;
-            document.getElementById('logsNextBtn').disabled = true;
-            if (!logsHasLoaded) {
-                renderLogsEmptyState('加载中...');
-            }
-
-            const res = await API.getJSON(`/api/admin/logs?page=${requestedPage}&pageSize=${logsPageSize}`);
-            if (reqId !== logsRequestSeq || res.unauthorized) return;
-
-            if (!res.ok) {
-                const msg = formatLoadError(res, '加载审计日志');
-                if (!logsHasLoaded) {
-                    container.replaceChildren(createErrorStateNode(msg, () => loadLogs(requestedPage)));
-                } else {
-                    showToast(msg, 'error');
-                }
-                updateLogsPaginationUI();
-                return;
-            }
-
-            const logs = Array.isArray(res.data.logs) ? res.data.logs : [];
-            const total = Number(res.data.total) || 0;
-            const totalPages = Math.max(1, Math.ceil(total / logsPageSize));
-            if (logs.length === 0 && total > 0 && requestedPage > totalPages) {
-                return loadLogs(totalPages);
-            }
-            logsTotal = total;
-            logsPage = Math.min(requestedPage, totalPages);
-            logsHasLoaded = true;
-
             if (logs.length === 0) {
-                renderLogsEmptyState('暂无日志记录');
+                container.innerHTML = '<div class="empty-state">暂无日志记录</div>';
             } else {
-                const frag = document.createDocumentFragment();
-                for (const log of logs) {
-                    const entry = document.createElement('div');
-                    entry.className = 'log-entry';
-
-                    const timeEl = document.createElement('span');
-                    timeEl.className = 'log-time';
-                    const ts = Number(log.created_at);
-                    timeEl.textContent = Number.isFinite(ts) && ts > 0
-                        ? new Date(ts * 1000).toLocaleString('zh-CN')
-                        : '-';
-
-                    const actionEl = document.createElement('span');
-                    actionEl.className = 'log-action';
-                    actionEl.textContent = LOG_ACTION_LABELS[log.action] || String(log.action || '');
-
-                    const detailEl = document.createElement('span');
-                    detailEl.className = 'log-detail';
-                    detailEl.textContent = formatLogDetail(log);
-
-                    entry.appendChild(timeEl);
-                    entry.appendChild(actionEl);
-                    entry.appendChild(detailEl);
-                    frag.appendChild(entry);
-                }
-                container.replaceChildren(frag);
+                container.innerHTML = logs.map(log => {
+                    const time = new Date(log.created_at * 1000).toLocaleString('zh-CN');
+                    const actionLabels = {
+                        'init_admin': '初始化管理员',
+                        'create_user': '创建用户',
+                        'delete_user': '删除用户',
+                        'role_change': '角色变更',
+                        'reset_password': '重置密码',
+                        'cleanup_logs': '清理日志',
+                        'regenerate_token': '重新生成令牌',
+                    };
+                    const actionLabel = actionLabels[log.action] || log.action;
+                    const target = log.target_username ? `→ ${esc(log.target_username)}` : '';
+                    let detail = '';
+                    try {
+                        const d = JSON.parse(log.detail || '{}');
+                        if (log.action === 'role_change') detail = `${d.old_role} → ${d.new_role}`;
+                        else if (log.action === 'cleanup_logs') detail = `删除 ${d.deleted} 条`;
+                        else if (d.role) detail = `角色: ${d.role}`;
+                    } catch(_) { detail = log.detail || ''; }
+                    return `<div class="log-entry">
+                        <span class="log-time">${time}</span>
+                        <span class="log-action">${actionLabel}</span>
+                        <span class="log-detail">${esc(log.admin_username)} ${target} ${detail} ${log.ip ? `[${log.ip}]` : ''}</span>
+                    </div>`;
+                }).join('');
             }
 
-            updateLogsPaginationUI();
+            // Pagination
+            const totalPages = Math.max(1, Math.ceil(logsTotal / logsPageSize));
+            const pag = document.getElementById('logsPagination');
+            pag.style.display = logsTotal > logsPageSize ? '' : 'none';
+            document.getElementById('logsPageInfo').textContent = `第 ${logsPage} / ${totalPages} 页（共 ${logsTotal} 条）`;
+            document.getElementById('logsPrevBtn').disabled = logsPage <= 1;
+            document.getElementById('logsNextBtn').disabled = logsPage >= totalPages;
         }
 
         // ---- Log Cleanup ----
         function showCleanupDialog() {
-            removeDialogsByType('cleanup-logs');
-
             const overlay = document.createElement('div');
             overlay.className = 'dialog-overlay';
-            overlay.dataset.dialogType = 'cleanup-logs';
-
-            const card = document.createElement('div');
-            card.className = 'dialog-card';
-
-            const title = document.createElement('h3');
-            title.textContent = '导出并清理旧日志';
-            card.appendChild(title);
-
-            const desc = document.createElement('p');
-            desc.className = 'dialog-desc';
-            desc.textContent = '将导出并删除指定天数之前的日志。导出的日志将以 JSON 文件下载。';
-            card.appendChild(desc);
-
-            const field = document.createElement('div');
-            field.className = 'form-field';
-            const label = document.createElement('label');
-            label.textContent = '清理多少天前的日志';
-            const input = document.createElement('input');
-            input.type = 'text';
-            input.inputMode = 'numeric';
-            input.value = '30';
-            input.style.width = '120px';
-            field.appendChild(label);
-            field.appendChild(input);
-            card.appendChild(field);
-
-            const actions = document.createElement('div');
-            actions.className = 'dialog-actions';
-
-            const cancelBtn = document.createElement('button');
-            cancelBtn.type = 'button';
-            cancelBtn.className = 'btn btn-outline';
-            cancelBtn.textContent = '取消';
-
-            const confirmBtn = document.createElement('button');
-            confirmBtn.type = 'button';
-            confirmBtn.className = 'btn btn-danger';
-            confirmBtn.textContent = '导出并清理';
-
-            actions.appendChild(cancelBtn);
-            actions.appendChild(confirmBtn);
-            card.appendChild(actions);
-            overlay.appendChild(card);
+            overlay.innerHTML = `
+                <div class="dialog-card">
+                    <h3>导出并清理旧日志</h3>
+                    <p style="font-size:13px;color:var(--text-secondary);margin-bottom:12px;">
+                        将导出并删除指定天数之前的日志。导出的日志将以 JSON 文件下载。
+                    </p>
+                    <div class="form-field">
+                        <label>清理多少天前的日志</label>
+                        <input type="number" id="cleanupDaysInput" min="1" value="30" style="width:120px;">
+                    </div>
+                    <div class="dialog-actions">
+                        <button class="btn btn-outline" id="cleanupCancel">取消</button>
+                        <button class="btn btn-danger" id="cleanupConfirm">导出并清理</button>
+                    </div>
+                </div>
+            `;
             document.body.appendChild(overlay);
-
-            input.focus();
-            cancelBtn.addEventListener('click', () => overlay.remove());
-            overlay.addEventListener('click', (e) => {
-                if (e.target === overlay) overlay.remove();
-            });
-
-            const submitCleanup = async () => {
-                const daysCheck = parseStrictPositiveInt(input);
-                if (!daysCheck.ok) {
-                    showToast(daysCheck.error, 'error');
-                    input.focus();
-                    return;
-                }
-                await runWithLock('cleanup-logs', confirmBtn, async () => {
-                    const res = await API.postJSON('/api/admin/logs/cleanup', { beforeDays: daysCheck.value });
-                    if (res.unauthorized) return;
-                    if (res.ok) {
-                        const d = res.data;
-                        if (Array.isArray(d.exported) && d.exported.length > 0) {
-                            const blob = new Blob([JSON.stringify(d.exported, null, 2)], { type: 'application/json' });
-                            const url = URL.createObjectURL(blob);
-                            const a = document.createElement('a');
-                            a.href = url;
-                            a.download = `admin-logs-export-${new Date().toISOString().slice(0, 10)}.json`;
-                            a.style.display = 'none';
-                            document.body.appendChild(a);
-                            a.click();
-                            a.remove();
-                            setTimeout(() => URL.revokeObjectURL(url), 1000);
-                        }
-                        showToast(`已清理 ${d.deleted ?? 0} 条日志`);
-                        overlay.remove();
-                        loadLogs(1);
-                    } else {
-                        showToast(res.error || '清理失败', 'error');
+            document.getElementById('cleanupDaysInput').focus();
+            document.getElementById('cleanupCancel').onclick = () => overlay.remove();
+            overlay.onclick = (e) => { if (e.target === overlay) overlay.remove(); };
+            document.getElementById('cleanupConfirm').onclick = async () => {
+                const days = parseInt(document.getElementById('cleanupDaysInput').value, 10);
+                if (!days || days < 1) { showToast('天数必须大于 0', 'error'); return; }
+                const resp = await API.postJSON('/api/admin/logs/cleanup', { beforeDays: days });
+                if (!resp) return;
+                const d = await resp.json();
+                if (d.ok) {
+                    // Download exported logs as JSON
+                    if (d.exported && d.exported.length > 0) {
+                        const blob = new Blob([JSON.stringify(d.exported, null, 2)], { type: 'application/json' });
+                        const url = URL.createObjectURL(blob);
+                        const a = document.createElement('a');
+                        a.href = url;
+                        a.download = `admin-logs-export-${new Date().toISOString().slice(0,10)}.json`;
+                        a.click();
+                        URL.revokeObjectURL(url);
                     }
-                });
-            };
-
-            confirmBtn.addEventListener('click', submitCleanup);
-            input.addEventListener('keydown', (e) => {
-                if (e.key === 'Enter') {
-                    e.preventDefault();
-                    submitCleanup();
+                    showToast(`已清理 ${d.deleted} 条日志`);
+                    overlay.remove();
+                    logsPage = 1;
+                    loadLogs();
+                } else {
+                    showToast(d.error || '清理失败', 'error');
                 }
-            });
+            };
         }
 
         // ---- Regenerate Token ----
         function showRegenerateTokenDialog() {
             if (!confirm('确定要重新生成管理令牌？\n\n旧令牌将立即失效，您需要保存新令牌才能再次访问管理面板。')) return;
-            doRegenerateToken(document.getElementById('regenerateTokenBtn'));
+            doRegenerateToken();
         }
 
-        async function doRegenerateToken(triggerBtn) {
-            await runWithLock('regenerate-token', triggerBtn, async () => {
-                const res = await API.postJSON('/api/admin/token/regenerate', {});
-                if (res.unauthorized) return;
-                if (!res.ok) {
-                    showToast(res.error || '重新生成失败', 'error');
-                    return;
-                }
+        async function doRegenerateToken() {
+            const resp = await API.postJSON('/api/admin/token/regenerate', {});
+            if (!resp) return;
+            const d = await resp.json();
+            if (!d.ok) { showToast(d.error || '重新生成失败', 'error'); return; }
 
-                const newToken = String(res.data.token || '');
-                if (!newToken) {
-                    showToast('重新生成失败：未返回新令牌', 'error');
-                    return;
-                }
+            const newToken = d.token;
+            const newAdminUrl = `${location.origin}/admin?token=${encodeURIComponent(newToken)}`;
+            const overlay = document.createElement('div');
+            overlay.className = 'dialog-overlay';
+            overlay.innerHTML = `
+                <div class="dialog-card" style="width:480px;">
+                    <h3>新的管理令牌</h3>
+                    <p style="font-size:13px;color:var(--text-secondary);margin-bottom:12px;">
+                        令牌已重新生成。请立即保存新令牌，此窗口关闭后将无法再次查看。
+                    </p>
+                    <div style="background:rgba(0,0,0,0.15);border-radius:8px;padding:12px 14px;margin-bottom:12px;word-break:break-all;">
+                        <code id="newTokenValue" style="font-family:'SF Mono','Fira Code','Consolas',monospace;font-size:13px;color:var(--primary);user-select:all;">${esc(newToken)}</code>
+                    </div>
+                    <div style="display:flex;gap:8px;margin-bottom:16px;">
+                        <button class="btn btn-primary btn-sm" id="copyNewTokenBtn">复制令牌</button>
+                        <button class="btn btn-outline btn-sm" id="copyNewUrlBtn">复制新管理面板链接</button>
+                    </div>
+                    <p style="font-size:12px;color:var(--danger);margin-bottom:16px;">⚠ 旧令牌已失效。关闭此窗口后，将使用新令牌跳转到管理面板。</p>
+                    <div class="dialog-actions">
+                        <button class="btn btn-primary" id="newTokenDone">确认并跳转</button>
+                    </div>
+                </div>
+            `;
+            document.body.appendChild(overlay);
 
-                // 更新闭包令牌，后续请求自动使用新令牌且不跳转带 ?token= 的 URL
-                adminToken = newToken;
-                const newAdminUrl = `${location.origin}/admin?token=${encodeURIComponent(newToken)}`;
-
-                removeDialogsByType('regenerate-token');
-
-                const overlay = document.createElement('div');
-                overlay.className = 'dialog-overlay';
-                overlay.dataset.dialogType = 'regenerate-token';
-
-                const card = document.createElement('div');
-                card.className = 'dialog-card dialog-card-wide';
-
-                const title = document.createElement('h3');
-                title.textContent = '新的管理令牌';
-                card.appendChild(title);
-
-                const desc = document.createElement('p');
-                desc.className = 'dialog-desc';
-                desc.textContent = '令牌已重新生成。请立即保存新令牌，此窗口关闭后将无法再次查看。';
-                card.appendChild(desc);
-
-                const tokenBox = document.createElement('div');
-                tokenBox.className = 'token-box';
-                const tokenCode = document.createElement('code');
-                tokenCode.className = 'token-code';
-                tokenCode.textContent = newToken;
-                tokenBox.appendChild(tokenCode);
-                card.appendChild(tokenBox);
-
-                const copyRow = document.createElement('div');
-                copyRow.className = 'token-copy-actions';
-
-                const copyTokenBtn = document.createElement('button');
-                copyTokenBtn.type = 'button';
-                copyTokenBtn.className = 'btn btn-primary btn-sm';
-                copyTokenBtn.textContent = '复制令牌';
-
-                const copyUrlBtn = document.createElement('button');
-                copyUrlBtn.type = 'button';
-                copyUrlBtn.className = 'btn btn-outline btn-sm';
-                copyUrlBtn.textContent = '复制新管理面板链接';
-
-                copyRow.appendChild(copyTokenBtn);
-                copyRow.appendChild(copyUrlBtn);
-                card.appendChild(copyRow);
-
-                const warn = document.createElement('p');
-                warn.className = 'token-warn-text';
-                warn.textContent = '⚠ 旧令牌已失效，当前页面已自动切换为新令牌。关闭此窗口后不会在地址栏暴露令牌。';
-                card.appendChild(warn);
-
-                const actions = document.createElement('div');
-                actions.className = 'dialog-actions';
-                const doneBtn = document.createElement('button');
-                doneBtn.type = 'button';
-                doneBtn.className = 'btn btn-primary';
-                doneBtn.textContent = '我已保存，关闭';
-                actions.appendChild(doneBtn);
-                card.appendChild(actions);
-
-                overlay.appendChild(card);
-                document.body.appendChild(overlay);
-
-                copyTokenBtn.addEventListener('click', () => copyTextSafe(newToken, '令牌已复制'));
-                copyUrlBtn.addEventListener('click', () => copyTextSafe(newAdminUrl, '链接已复制'));
-                doneBtn.addEventListener('click', () => overlay.remove());
-
-                loadLogs(1);
-            });
+            document.getElementById('copyNewTokenBtn').onclick = () => {
+                navigator.clipboard.writeText(newToken).then(() => showToast('令牌已复制')).catch(() => {
+                    const ta = document.createElement('textarea');
+                    ta.value = newToken;
+                    document.body.appendChild(ta);
+                    ta.select();
+                    document.execCommand('copy');
+                    ta.remove();
+                    showToast('令牌已复制');
+                });
+            };
+            document.getElementById('copyNewUrlBtn').onclick = () => {
+                navigator.clipboard.writeText(newAdminUrl).then(() => showToast('链接已复制')).catch(() => {
+                    const ta = document.createElement('textarea');
+                    ta.value = newAdminUrl;
+                    document.body.appendChild(ta);
+                    ta.select();
+                    document.execCommand('copy');
+                    ta.remove();
+                    showToast('链接已复制');
+                });
+            };
+            document.getElementById('newTokenDone').onclick = () => {
+                location.href = newAdminUrl;
+            };
         }
 
-        // ---- Admin Events ----
-        function setupAdminEvents() {
-            if (adminEventsBound) return;
-            adminEventsBound = true;
-
-            document.getElementById('createUserBtn').addEventListener('click', createUser);
-            document.getElementById('cleanupLogsBtn').addEventListener('click', showCleanupDialog);
-            document.getElementById('regenerateTokenBtn').addEventListener('click', showRegenerateTokenDialog);
-
-            document.getElementById('logsPrevBtn').addEventListener('click', () => {
-                if (logsPage > 1) loadLogs(logsPage - 1);
-            });
-
-            document.getElementById('logsNextBtn').addEventListener('click', () => {
-                const totalPages = Math.max(1, Math.ceil(logsTotal / logsPageSize));
-                if (logsPage < totalPages) loadLogs(logsPage + 1);
-            });
-
+        // ---- Events ----
+        function setupEvents() {
+            document.getElementById('createUserBtn').onclick = createUser;
+            document.getElementById('cleanupLogsBtn').onclick = showCleanupDialog;
+            document.getElementById('regenerateTokenBtn').onclick = showRegenerateTokenDialog;
+            document.getElementById('logoutBtn').onclick = async () => {
+                await API.postJSON('/api/auth/logout', {});
+                location.href = '/';
+            };
+            document.getElementById('logsPrevBtn').onclick = () => {
+                if (logsPage > 1) { logsPage--; loadLogs(); }
+            };
+            document.getElementById('logsNextBtn').onclick = () => {
+                const totalPages = Math.ceil(logsTotal / logsPageSize);
+                if (logsPage < totalPages) { logsPage++; loadLogs(); }
+            };
+            // Enter key for create user
             document.getElementById('newPassword').addEventListener('keydown', (e) => {
-                if (e.key === 'Enter') {
-                    e.preventDefault();
-                    createUser();
-                }
-            });
-
-            document.getElementById('usersTableBody').addEventListener('click', (e) => {
-                const btn = e.target.closest('button[data-action][data-user-id]');
-                if (!btn || btn.disabled) return;
-                const user = usersById.get(btn.dataset.userId);
-                if (!user) return;
-                handleUserAction(btn.dataset.action, user, btn);
+                if (e.key === 'Enter') { e.preventDefault(); createUser(); }
             });
         }
 

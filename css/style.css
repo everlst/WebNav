@@ -9,7 +9,6 @@
     --text-color: #333;
     --text-secondary: #666;
     --primary-color: #0078d4;
-    --primary-rgb: 0, 120, 212;
     --primary-hover: #006cbd;
     --primary-soft: rgba(0, 120, 212, 0.08);
     --border-color: #e0e0e0;
@@ -45,7 +44,6 @@
     --text-color: #e6ecf3;
     --text-secondary: #9aa6b8;
     --primary-color: #5aa7ff;
-    --primary-rgb: 90, 167, 255;
     --primary-hover: #72b6ff;
     --primary-soft: rgba(90, 167, 255, 0.16);
     --border-color: rgba(255,255,255,0.1);
@@ -76,7 +74,6 @@
         --text-color: #e6ecf3;
         --text-secondary: #9aa6b8;
         --primary-color: #5aa7ff;
-        --primary-rgb: 90, 167, 255;
         --primary-hover: #72b6ff;
         --primary-soft: rgba(90, 167, 255, 0.16);
         --border-color: rgba(255,255,255,0.1);
@@ -231,18 +228,7 @@ body.custom-bg-enabled:not(.bg-ready)::before {
 }
 
 .container.visible {
-    opacity: 1;
-}
-
-.container.visible header,
-.container.visible .content {
     opacity: var(--ui-opacity, 1);
-}
-
-@media (min-width: 768px) {
-    .container.visible .sidebar {
-        opacity: var(--ui-opacity, 1);
-    }
 }
 
 /* Header & Search */
@@ -269,7 +255,6 @@ header {
 .search-wrapper {
     display: flex;
     width: 100%;
-    min-width: 0;
     max-width: 1000px;
     box-shadow: var(--shadow);
     border-radius: 24px;
@@ -311,8 +296,6 @@ header {
 
 .search-bar input {
     flex: 1;
-    min-width: 0;
-    width: 0;
     padding: 12px 20px;
     border-radius: 0 24px 24px 0;
     border: 1px solid var(--border-color);
@@ -343,7 +326,7 @@ header {
     display: flex;
     align-items: center;
     justify-content: center;
-    z-index: 100;
+    z-index: 1200;
     padding: 0;
     opacity: var(--ui-opacity, 1);
     transition: background-color 0.3s cubic-bezier(0.175, 0.885, 0.32, 1.275), transform 0.3s cubic-bezier(0.175, 0.885, 0.32, 1.275), box-shadow 0.3s cubic-bezier(0.175, 0.885, 0.32, 1.275);
@@ -474,7 +457,6 @@ main {
 
 .sidebar .delete-cat {
     opacity: 0;
-    pointer-events: none;
     font-size: 12px;
     color: var(--text-secondary);
     padding: 2px 6px;
@@ -483,7 +465,6 @@ main {
 @media (hover: hover) and (pointer: fine) {
     .sidebar li:hover .delete-cat {
         opacity: 1;
-        pointer-events: auto;
     }
     .sidebar .delete-cat:hover {
         color: red;
@@ -1324,6 +1305,36 @@ body:has(.modal:not(.hidden)) .user-menu-popup {
     margin: 12px 0;
 }
 
+.folder-item {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 8px;
+    padding: 10px;
+    border: 1px solid var(--border-color);
+    border-radius: 10px;
+    text-decoration: none;
+    color: inherit;
+    background: var(--card-bg);
+    transition: box-shadow 0.2s, border-color 0.2s;
+}
+
+.folder-item:hover {
+    border-color: var(--primary-color);
+    box-shadow: 0 4px 12px rgba(0,0,0,0.08);
+}
+
+.folder-item img {
+    width: 42px;
+    height: 42px;
+    object-fit: contain;
+}
+
+.folder-item .title {
+    font-size: 14px;
+    text-align: center;
+}
+
 .folder-empty {
     font-size: 14px;
     color: var(--text-secondary);
@@ -1623,7 +1634,7 @@ body.modal-open #bookmarkGrid .bookmark-card {
     border-radius: 8px;
     box-shadow: 0 4px 16px rgba(0,0,0,0.15);
     min-width: 140px;
-    z-index: 2000;
+    z-index: 10000;
     padding: 4px 0;
     animation: scaleIn 0.15s ease-out;
 }
@@ -1748,27 +1759,23 @@ body.batch-select-active .folder-modal .add-bookmark-card {
 /* 批量操作浮动提示 */
 .batch-status-bar {
     position: fixed;
-    bottom: calc(24px + env(safe-area-inset-bottom, 0px));
+    bottom: 24px;
     left: 50%;
     transform: translateX(-50%);
     display: flex;
     align-items: center;
-    justify-content: center;
-    flex-wrap: wrap;
-    max-width: calc(100vw - 24px);
     gap: 12px;
     padding: 10px 16px;
     background: var(--card-bg);
     border: 1px solid var(--primary-color);
     border-radius: 8px;
     box-shadow: 0 4px 16px rgba(0,0,0,0.15);
-    z-index: 1050;
+    z-index: 1100;
     animation: fadeInUp 0.3s ease-out;
     font-size: 13px;
 }
 
-.batch-status-bar.hidden,
-body:has(#settingsModal:not(.hidden), #categoryModal:not(.hidden), #profileModal:not(.hidden), #bookmarkModal:not(.hidden)) .batch-status-bar {
+.batch-status-bar.hidden {
     display: none;
 }
 
@@ -2114,9 +2121,6 @@ body:has(#settingsModal:not(.hidden), #categoryModal:not(.hidden), #profileModal
     }
 
     .sidebar-search input,
-    .modal-body .form-group input,
-    .modal-body .form-group select,
-    .modal-body .form-group textarea,
     .modal-body input,
     .modal-body select,
     .modal-body textarea {
@@ -2163,22 +2167,6 @@ body:has(#settingsModal:not(.hidden), #categoryModal:not(.hidden), #profileModal
     body.sidebar-open .sidebar-backdrop {
         opacity: 1;
         pointer-events: auto;
-    }
-
-    body.sidebar-open .settings-fab,
-    body.sidebar-open .user-fab,
-    body.sidebar-open .user-menu-popup,
-    body.batch-select-active .settings-fab,
-    body.batch-select-active .user-fab,
-    body.batch-select-active .user-menu-popup {
-        display: none;
-    }
-
-    .batch-status-bar {
-        bottom: calc(14px + env(safe-area-inset-bottom, 0px));
-        max-width: calc(100vw - 24px);
-        gap: 8px;
-        padding: 8px 12px;
     }
 
     .content {
@@ -2283,9 +2271,7 @@ body:has(#settingsModal:not(.hidden), #categoryModal:not(.hidden), #profileModal
     pointer-events: none;
     transition: opacity 0.3s, transform 0.3s;
     box-shadow: 0 4px 16px rgba(0,0,0,0.25);
-    max-width: calc(100vw - 32px);
-    white-space: normal;
-    text-align: center;
+    white-space: nowrap;
 }
 .webnav-toast.visible {
     opacity: 1;
@@ -2297,7 +2283,7 @@ body:has(#settingsModal:not(.hidden), #categoryModal:not(.hidden), #profileModal
 .confirm-overlay {
     position: fixed;
     inset: 0;
-    z-index: 3000;
+    z-index: 10000;
     display: flex;
     justify-content: center;
     align-items: center;
@@ -2390,8 +2376,7 @@ body:has(#settingsModal:not(.hidden), #categoryModal:not(.hidden), #profileModal
 /* On touch-only devices, hide hover action buttons;
    users use long-press → context menu instead */
 @media (hover: none) {
-    .card-actions,
-    .sidebar .delete-cat {
+    .card-actions {
         display: none !important;
     }
 }
@@ -2414,7 +2399,7 @@ body:has(#settingsModal:not(.hidden), #categoryModal:not(.hidden), #profileModal
 
 .icon-cache-status-text {
     font-size: 14px;
-    color: var(--text-color);
+    color: var(--text-primary);
     font-weight: 500;
 }
 
@@ -2464,7 +2449,7 @@ body:has(#settingsModal:not(.hidden), #categoryModal:not(.hidden), #profileModal
 
 .uncached-icon-item .uncached-bm-title {
     font-weight: 500;
-    color: var(--text-color);
+    color: var(--text-primary);
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
@@ -2550,7 +2535,7 @@ body:has(#settingsModal:not(.hidden), #categoryModal:not(.hidden), #profileModal
     display: flex;
     align-items: center;
     justify-content: center;
-    z-index: 100;
+    z-index: 1200;
     padding: 0;
     opacity: var(--ui-opacity, 1);
     transition: background-color 0.3s, transform 0.3s, box-shadow 0.3s;
@@ -2582,7 +2567,7 @@ body:has(#settingsModal:not(.hidden), #categoryModal:not(.hidden), #profileModal
     border: 1px solid var(--border-color);
     border-radius: 12px;
     box-shadow: 0 8px 32px rgba(0,0,0,0.18);
-    z-index: 200;
+    z-index: 1300;
     overflow: hidden;
     opacity: var(--ui-opacity, 1);
 }
@@ -2664,9 +2649,6 @@ body:has(#settingsModal:not(.hidden), #categoryModal:not(.hidden), #profileModal
     padding: 40px 36px 32px;
     width: 360px;
     max-width: 90vw;
-    max-height: calc(100dvh - 32px);
-    overflow-y: auto;
-    -webkit-overflow-scrolling: touch;
 }
 
 .login-card h2 {
@@ -2772,19 +2754,6 @@ body:has(#settingsModal:not(.hidden), #categoryModal:not(.hidden), #profileModal
     line-height: 1.5;
 }
 
-.token-actions {
-    display: flex;
-    justify-content: center;
-    margin: -6px 0 12px;
-}
-
-.token-actions button {
-    width: 100%;
-    padding: 9px 14px;
-    border-radius: 8px;
-    font-size: 14px;
-}
-
 .token-warning {
     background: rgba(229, 57, 53, 0.1);
     border: 1px solid rgba(229, 57, 53, 0.3);
@@ -2816,17 +2785,17 @@ body:has(#settingsModal:not(.hidden), #categoryModal:not(.hidden), #profileModal
 }
 
 /* ===== 移动端适配 ===== */
-@media (max-width: 767px) {
+@media (max-width: 768px) {
     .user-fab {
-        bottom: calc(68px + env(safe-area-inset-bottom, 0px));
+        bottom: 72px;
         right: 16px;
         width: 38px !important;
         height: 38px !important;
     }
 
     .user-menu-popup {
-        bottom: calc(116px + env(safe-area-inset-bottom, 0px));
-        right: 14px;
+        bottom: 118px;
+        right: 16px;
     }
 
     .login-card {
@@ -2925,7 +2894,7 @@ body:has(#settingsModal:not(.hidden), #categoryModal:not(.hidden), #profileModal
 .backup-item-time {
     flex: 1;
     min-width: 0;
-    color: var(--text-color);
+    color: var(--text-primary);
 }
 
 .backup-item-ago {
@@ -2942,7 +2911,7 @@ body:has(#settingsModal:not(.hidden), #categoryModal:not(.hidden), #profileModal
     cursor: pointer;
     border: 1px solid var(--border-color);
     background: transparent;
-    color: var(--text-color);
+    color: var(--text-primary);
     transition: background 0.15s, border-color 0.15s;
 }
 

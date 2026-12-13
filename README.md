@@ -137,6 +137,8 @@
 
 #### Docker 部署（推荐）
 
+Compose 默认使用 `evlst/webnav:latest`。要固定或回退到指定版本，将镜像标签改为对应版本号，例如 `evlst/webnav:v2.1`。
+
 ##### 使用 Docker Compose
 
 1. 创建 `docker-compose.yml`：
@@ -477,10 +479,11 @@ WebNav/
 docker build -t webnav:latest .
 ```
 
-多平台构建：
+发布时为 `VERSION` 指定尚未使用的版本号（如 `v2.1.1`）。每次发布同时推送版本标签和 `latest`，已发布的版本标签保留原镜像。
 
 ```bash
-docker buildx build --platform linux/amd64,linux/arm64 -t evlst/webnav:latest --push .
+docker buildx build --builder multiarch --platform linux/amd64,linux/arm64 --no-cache \
+  -t "evlst/webnav:${VERSION:?}" -t evlst/webnav:latest --push .
 ```
 
 ---
@@ -704,6 +707,8 @@ This project is 100% coded by AI. Thanks to Claude Sonnet 4.5, Claude Opus 4.5, 
 ### 🚀 Quick Start
 
 #### Docker Deployment (Recommended)
+
+Compose defaults to `evlst/webnav:latest`. To pin or roll back to a release, use its version tag, such as `evlst/webnav:v2.1`.
 
 ##### Using Docker Compose
 
@@ -959,10 +964,11 @@ WebNav/
 docker build -t webnav:latest .
 ```
 
-Multi-platform build:
+Set `VERSION` to an unused release tag such as `v2.1.1`. Publish the version tag and `latest` together. Keep existing version tags unchanged.
 
 ```bash
-docker buildx build --platform linux/amd64,linux/arm64 -t evlst/webnav:latest --push .
+docker buildx build --builder multiarch --platform linux/amd64,linux/arm64 --no-cache \
+  -t "evlst/webnav:${VERSION:?}" -t evlst/webnav:latest --push .
 ```
 
 ---

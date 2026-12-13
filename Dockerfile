@@ -2,13 +2,9 @@ FROM python:3.12-slim
 
 WORKDIR /app
 
-COPY server.py newtab.html admin.html ./
-COPY css ./css
-COPY js ./js
-COPY icons ./icons
-COPY default_icons ./default_icons
+COPY . /app
 
-ENV WEBNAV_DATA_DIR=/data PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
+ENV WEBNAV_DATA_DIR=/data
 
 VOLUME ["/data"]
 
