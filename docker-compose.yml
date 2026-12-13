@@ -1,14 +1,13 @@
-version: "3.8"
-
 services:
   webnav:
     image: evlst/webnav:latest
     container_name: webnav
     ports:
-      - "19792:19792"
+      - "127.0.0.1:19792:19792"
     volumes:
       - ./data:/data
-    environment:
-      - WEBNAV_ADMIN_USER=admin
-      - WEBNAV_ADMIN_PASSWORD=admin123
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
     restart: always

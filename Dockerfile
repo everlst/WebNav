@@ -2,9 +2,18 @@ FROM python:3.12-slim
 
 WORKDIR /app
 
-COPY . /app
+RUN groupadd --gid 1000 webnav && useradd --uid 1000 --gid webnav --no-create-home webnav \
+    && install -d -o webnav -g webnav /data
 
-ENV WEBNAV_DATA_DIR=/data
+COPY server.py newtab.html admin.html ./
+COPY css ./css
+COPY js ./js
+COPY icons ./icons
+COPY default_icons ./default_icons
+
+ENV WEBNAV_DATA_DIR=/data PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
+
+USER webnav
 
 VOLUME ["/data"]
 

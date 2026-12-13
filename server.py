@@ -4,20 +4,26 @@ from __future__ import annotations
 import argparse
 import hashlib
 import hmac
+import http.client
 import io
+import ipaddress
 import json
+import math
 import mimetypes
 import os
 import re
 import secrets
+import socket
 import sqlite3
-import sys
+import ssl
 import threading
 import time
-import urllib.error
+import traceback
 import urllib.parse
-import urllib.request
 import zipfile
+import zlib
+from concurrent.futures import Future
+from contextlib import contextmanager
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from http.cookies import SimpleCookie
@@ -32,42 +38,59 @@ DEFAULT_DATA_DIR = Path(os.environ.get("WEBNAV_DATA_DIR", "/data"))
 DEFAULT_REMOTE_ASSET_MAX_BYTES = 30 * 1024 * 1024
 DEFAULT_REMOTE_TEXT_MAX_BYTES = 1024 * 1024
 REMOTE_FETCH_TIMEOUT_SECONDS = 15
+MAX_REDIRECTS = 5
+MAX_JSON_BYTES = 64 * 1024
+MAX_STORAGE_BYTES = 30 * 1024 * 1024
+MAX_IMPORT_BYTES = 50 * 1024 * 1024
+MAX_ZIP_ASSETS = 2000
+MAX_ZIP_FILE_BYTES = 30 * 1024 * 1024
+MAX_ZIP_TOTAL_BYTES = 100 * 1024 * 1024
+SOCKET_TIMEOUT_SECONDS = 30
 
 SESSION_COOKIE_NAME = "webnav_session"
-SESSION_COOKIE_MAX_AGE = 315360000  # ~10 years
+SESSION_COOKIE_MAX_AGE = 30 * 86400
+CSRF_COOKIE_NAME = "webnav_csrf"
+CSRF_TOKEN = re.compile(r"[A-Za-z0-9_-]{32,128}")
+ADMIN_COOKIE_NAME = "webnav_admin_token"
+ADMIN_COOKIE_MAX_AGE = 8 * 3600
+MIN_PASSWORD_LENGTH = 8
+DUMMY_PASSWORD_HASH = f"{'0' * 32}${'0' * 64}"
 
 # Login rate-limiting
 RATE_LIMIT_MAX_FAILURES = 10
 RATE_LIMIT_WINDOW_SECONDS = 600  # 10 minutes
 RATE_LIMIT_CLEANUP_INTERVAL = 3600  # 1 hour
+RATE_LIMIT_CAPACITY = 10000
 
 # Data backup (change-triggered)
 BACKUP_MAX_PER_USER = 3  # keep last 3 backups per user
 
-# Default bookmark URLs used to detect data reset
-DEFAULT_BOOKMARK_URLS = frozenset(
-    bm["url"]
-    for bm in [
-        {"file": "google.png", "title": "Google", "url": "https://www.google.com"},
-        {
-            "file": "bilibili.png",
-            "title": "Bilibili",
-            "url": "https://www.bilibili.com",
-        },
-        {"file": "github.png", "title": "GitHub", "url": "https://github.com"},
-    ]
-)
+DATA_KEY = "MyLocalNewTabData"
+SETTINGS_KEY = "MyLocalNewTabSettings"
+ASSET_REFERENCE = re.compile(r"/assets/([0-9a-f]{32})", re.IGNORECASE)
 
 EXT_BY_MIME = {
     "image/jpeg": "jpg",
-    "image/jpg": "jpg",
     "image/png": "png",
     "image/webp": "webp",
     "image/avif": "avif",
     "image/gif": "gif",
-    "image/svg+xml": "svg",
     "image/x-icon": "ico",
     "image/vnd.microsoft.icon": "ico",
+}
+STATIC_EXTENSIONS = {
+    "css": {".css"},
+    "js": {".js"},
+    "icons": {".svg", ".png", ".ico", ".jpg", ".jpeg", ".webp", ".gif", ".avif"},
+    "default_icons": {".png", ".ico", ".jpg", ".jpeg", ".webp", ".gif", ".avif"},
+}
+PAGE_CSP = {
+    "newtab.html": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+    "img-src 'self' data: blob: https: http:; connect-src 'self' https: http:; "
+    "object-src 'none'; base-uri 'self'; frame-ancestors 'none'",
+    "admin.html": "default-src 'self'; script-src 'self' 'unsafe-inline'; "
+    "style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; "
+    "object-src 'none'; base-uri 'self'; frame-ancestors 'none'",
 }
 
 DEFAULT_ICONS_DIR = WORKSPACE_ROOT / "default_icons"
@@ -94,17 +117,15 @@ def normalize_area(area: str | None) -> str:
     return "local"
 
 
-def normalize_ext(ext: str | None) -> str:
-    if not ext:
-        return "bin"
-    clean = ext.lower().strip().lstrip(".")
-    if clean == "jpeg":
-        return "jpg"
-    if clean == "svg+xml":
-        return "svg"
-    if not re.fullmatch(r"[a-z0-9]{1,8}", clean):
-        return "bin"
-    return clean
+class RequestError(Exception):
+    def __init__(self, status: HTTPStatus, message: str) -> None:
+        super().__init__(message)
+        self.status = status
+
+
+class VersionConflict(Exception):
+    def __init__(self, version: int) -> None:
+        self.version = version
 
 
 def split_content_type(content_type: str | None) -> str:
@@ -113,39 +134,37 @@ def split_content_type(content_type: str | None) -> str:
     return content_type.split(";", 1)[0].strip().lower() or "application/octet-stream"
 
 
-def ext_from_filename(filename: str | None) -> str | None:
-    if not filename:
-        return None
-    base = filename.rsplit("/", 1)[-1].rsplit("\\", 1)[-1]
-    if "." not in base:
-        return None
-    return normalize_ext(base.rsplit(".", 1)[-1])
+def bitmap_mime(content: bytes) -> str | None:
+    if content.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if content.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if content.startswith((b"GIF87a", b"GIF89a")):
+        return "image/gif"
+    if content.startswith(b"RIFF") and content[8:12] == b"WEBP":
+        return "image/webp"
+    if content.startswith(b"\x00\x00\x01\x00") and int.from_bytes(content[4:6], "little"):
+        return "image/x-icon"
+    if content[4:8] == b"ftyp":
+        brands = (b"avif", b"avis")
+        box_end = min(int.from_bytes(content[:4], "big"), len(content), 4096)
+        if content[8:12] in brands or any(
+            content[offset:offset + 4] in brands for offset in range(16, box_end - 3, 4)
+        ):
+            return "image/avif"
+    return None
 
 
-def ext_from_url(url: str | None) -> str | None:
-    if not url:
-        return None
-    try:
-        parsed = urllib.parse.urlparse(url)
-        name = parsed.path.rsplit("/", 1)[-1]
-    except Exception:
-        return None
-    return ext_from_filename(name)
+def validate_username(value: Any) -> str:
+    username = value.strip() if isinstance(value, str) else ""
+    if not re.fullmatch(r"[A-Za-z0-9_\-\u4e00-\u9fff.]{1,64}", username):
+        raise ValueError("用户名须为 1–64 位中文、英文字母、数字、下划线、连字符或点")
+    return username
 
 
-def resolve_asset_ext(
-    mime: str, filename: str | None = None, source_url: str | None = None
-) -> str:
-    from_name = ext_from_filename(filename)
-    if from_name:
-        return from_name
-    from_url = ext_from_url(source_url)
-    if from_url:
-        return from_url
-    if mime in EXT_BY_MIME:
-        return EXT_BY_MIME[mime]
-    guessed = mimetypes.guess_extension(mime or "") or ""
-    return normalize_ext(guessed)
+def validate_password(password: Any) -> None:
+    if not isinstance(password, str) or len(password) < MIN_PASSWORD_LENGTH or not password.strip():
+        raise ValueError("密码至少 8 位且不能全为空白字符")
 
 
 def make_password_hash(password: str) -> str:
@@ -167,23 +186,26 @@ class LoginRateLimiter:
         self._lock = threading.Lock()
         self._failures: dict[str, list[float]] = {}
 
-    def record_failure(self, ip: str) -> None:
+    def record_failure(self, *keys: str) -> None:
         with self._lock:
-            self._failures.setdefault(ip, []).append(time.time())
+            for key in keys:
+                if key not in self._failures and len(self._failures) >= RATE_LIMIT_CAPACITY:
+                    self._failures.pop(next(iter(self._failures)))
+                timestamps = self._failures.pop(key, [])
+                self._failures[key] = (timestamps + [time.time()])[-RATE_LIMIT_MAX_FAILURES:]
 
-    def is_blocked(self, ip: str) -> bool:
+    def is_blocked(self, *keys: str) -> bool:
         with self._lock:
-            timestamps = self._failures.get(ip)
-            if not timestamps:
-                return False
             cutoff = time.time() - RATE_LIMIT_WINDOW_SECONDS
-            recent = [t for t in timestamps if t > cutoff]
-            self._failures[ip] = recent
-            return len(recent) >= RATE_LIMIT_MAX_FAILURES
+            return any(
+                sum(stamp > cutoff for stamp in self._failures.get(key, ())) >= RATE_LIMIT_MAX_FAILURES
+                for key in keys
+            )
 
-    def clear(self, ip: str) -> None:
+    def clear(self, *keys: str) -> None:
         with self._lock:
-            self._failures.pop(ip, None)
+            for key in keys:
+                self._failures.pop(key, None)
 
     def cleanup_all(self) -> None:
         cutoff = time.time() - RATE_LIMIT_WINDOW_SECONDS
@@ -221,8 +243,24 @@ class Database:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self.conn = sqlite3.connect(self.db_path, check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
-        self.lock = threading.Lock()
+        self.lock = threading.RLock()
+        self._in_transaction = False
         self._init_schema()
+
+    @contextmanager
+    def _transaction(self, *, write: bool = True):
+        with self.lock:
+            if self._in_transaction:
+                yield
+                return
+            with self.conn:
+                if not self.conn.in_transaction:
+                    self.conn.execute("BEGIN IMMEDIATE" if write else "BEGIN")
+                self._in_transaction = True
+                try:
+                    yield
+                finally:
+                    self._in_transaction = False
 
     def _init_schema(self) -> None:
         with self.lock:
@@ -275,6 +313,11 @@ class Database:
                     PRIMARY KEY (user_id, area, key)
                 );
 
+                CREATE TABLE IF NOT EXISTS storage_versions (
+                    user_id TEXT PRIMARY KEY,
+                    version INTEGER NOT NULL
+                );
+
                 CREATE TABLE IF NOT EXISTS assets (
                     id TEXT PRIMARY KEY,
                     ext TEXT NOT NULL,
@@ -298,8 +341,13 @@ class Database:
                 """
             )
             # Migrate old storage table (no user_id column) to new schema
-            self._migrate_storage_table()
-            self.conn.commit()
+            with self._transaction():
+                self._migrate_storage_table()
+                legacy_token = self.get_setting("admin_token")
+                if legacy_token is not None:
+                    if legacy_token and not self.get_setting("admin_token_hash"):
+                        self.set_setting("admin_token_hash", hashlib.sha256(legacy_token.encode()).hexdigest())
+                    self.conn.execute("DELETE FROM settings WHERE key = 'admin_token'")
 
     def _migrate_storage_table(self) -> None:
         """Add user_id column if missing (upgrade from single-user schema)."""
@@ -324,8 +372,8 @@ class Database:
 
     def _finish_storage_migration(self, admin_id: str) -> None:
         """Move rows from _storage_old to storage with user_id = admin_id."""
-        with self.lock:
-            try:
+        with self._transaction():
+            if self._migration_pending():
                 self.conn.execute(
                     """
                     INSERT OR IGNORE INTO storage (user_id, area, key, value, updated_at)
@@ -334,9 +382,11 @@ class Database:
                     (admin_id,),
                 )
                 self.conn.execute("DROP TABLE IF EXISTS _storage_old")
-                self.conn.commit()
-            except sqlite3.OperationalError:
-                pass  # _storage_old doesn't exist, nothing to migrate
+
+    def _migration_pending(self) -> bool:
+        return self.conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = '_storage_old'"
+        ).fetchone() is not None
 
     def close(self) -> None:
         with self.lock:
@@ -352,26 +402,25 @@ class Database:
         return row["value"] if row else None
 
     def set_setting(self, key: str, value: str) -> None:
-        with self.lock:
+        with self._transaction():
             self.conn.execute(
                 "INSERT INTO settings (key, value) VALUES (?, ?) "
                 "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
                 (key, value),
             )
-            self.conn.commit()
 
     def generate_admin_token(self) -> str:
         token = secrets.token_urlsafe(32)
-        self.set_setting("admin_token", token)
+        self.set_setting("admin_token_hash", hashlib.sha256(token.encode()).hexdigest())
         return token
 
     def verify_admin_token(self, token: str | None) -> bool:
-        if not token:
+        if not token or not re.fullmatch(r"[A-Za-z0-9_-]+", token):
             return False
-        stored = self.get_setting("admin_token")
+        stored = self.get_setting("admin_token_hash")
         if not stored:
             return False
-        return hmac.compare_digest(stored, token)
+        return hmac.compare_digest(stored, hashlib.sha256(token.encode()).hexdigest())
 
     # ---- user management -------------------------------------------------
 
@@ -390,10 +439,12 @@ class Database:
     def create_user(
         self, username: str, password: str, role: str = "user"
     ) -> dict[str, Any]:
+        username = validate_username(username)
+        validate_password(password)
         user_id = uuid4().hex
         ts = now_ts()
         pw_hash = make_password_hash(password)
-        with self.lock:
+        with self._transaction():
             self.conn.execute(
                 """
                 INSERT INTO users (id, username, original_username, password_hash, role, created_at, updated_at)
@@ -401,7 +452,6 @@ class Database:
                 """,
                 (user_id, username, username, pw_hash, role, ts, ts),
             )
-            self.conn.commit()
         return {
             "id": user_id,
             "username": username,
@@ -441,42 +491,43 @@ class Database:
         self, user_id: str, username: str | None = None, password: str | None = None
     ) -> bool:
         ts = now_ts()
-        with self.lock:
+        with self._transaction():
             user = self.conn.execute(
                 "SELECT id FROM users WHERE id = ?", (user_id,)
             ).fetchone()
             if not user:
                 return False
             if username is not None:
+                username = validate_username(username)
                 self.conn.execute(
                     "UPDATE users SET username = ?, updated_at = ? WHERE id = ?",
                     (username, ts, user_id),
                 )
             if password is not None:
+                validate_password(password)
                 pw_hash = make_password_hash(password)
                 self.conn.execute(
                     "UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?",
                     (pw_hash, ts, user_id),
                 )
-            self.conn.commit()
         return True
 
     def update_user_role(self, user_id: str, new_role: str) -> bool:
         ts = now_ts()
-        with self.lock:
+        with self._transaction():
             self.conn.execute(
                 "UPDATE users SET role = ?, updated_at = ? WHERE id = ?",
                 (new_role, ts, user_id),
             )
-            self.conn.commit()
         return True
 
     def delete_user(self, user_id: str) -> bool:
-        with self.lock:
+        with self._transaction():
             self.conn.execute("DELETE FROM storage WHERE user_id = ?", (user_id,))
+            self.conn.execute("DELETE FROM storage_backups WHERE user_id = ?", (user_id,))
+            self.conn.execute("DELETE FROM storage_versions WHERE user_id = ?", (user_id,))
             self.conn.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,))
             cursor = self.conn.execute("DELETE FROM users WHERE id = ?", (user_id,))
-            self.conn.commit()
             return cursor.rowcount > 0
 
     # ---- session management ----------------------------------------------
@@ -484,38 +535,39 @@ class Database:
     def create_session(self, user_id: str) -> str:
         token = secrets.token_urlsafe(48)
         ts = now_ts()
-        with self.lock:
+        with self._transaction():
             self.conn.execute(
                 "INSERT INTO sessions (token, user_id, created_at) VALUES (?, ?, ?)",
                 (token, user_id, ts),
             )
-            self.conn.commit()
         return token
 
     def get_session_user(self, token: str) -> dict[str, Any] | None:
         with self.lock:
             row = self.conn.execute(
                 """
-                SELECT u.id, u.username, u.original_username, u.role, u.created_at, u.updated_at
+                SELECT u.id, u.username, u.original_username, u.role, u.created_at, u.updated_at,
+                       s.created_at AS session_created
                 FROM sessions s JOIN users u ON s.user_id = u.id
                 WHERE s.token = ?
                 """,
                 (token,),
             ).fetchone()
-        return dict(row) if row else None
+            if not row:
+                return None
+            user = dict(row)
+            if user.pop("session_created") + SESSION_COOKIE_MAX_AGE <= now_ts():
+                self.delete_session(token)
+                return None
+            return user
 
     def delete_session(self, token: str) -> None:
-        with self.lock:
+        with self._transaction():
             self.conn.execute("DELETE FROM sessions WHERE token = ?", (token,))
-            self.conn.commit()
 
-    def delete_other_sessions(self, user_id: str, keep_token: str) -> None:
-        with self.lock:
-            self.conn.execute(
-                "DELETE FROM sessions WHERE user_id = ? AND token != ?",
-                (user_id, keep_token),
-            )
-            self.conn.commit()
+    def delete_user_sessions(self, user_id: str) -> None:
+        with self._transaction():
+            self.conn.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,))
 
     # ---- admin log -------------------------------------------------------
 
@@ -530,7 +582,7 @@ class Database:
         ip: str = "",
     ) -> None:
         ts = now_ts()
-        with self.lock:
+        with self._transaction():
             self.conn.execute(
                 """
                 INSERT INTO admin_logs (admin_id, admin_username, action, target_id, target_username, detail, ip, created_at)
@@ -547,7 +599,6 @@ class Database:
                     ts,
                 ),
             )
-            self.conn.commit()
 
     def get_admin_logs(
         self, page: int = 1, page_size: int = 30
@@ -559,14 +610,14 @@ class Database:
             total = total_row["cnt"] if total_row else 0
             offset = (page - 1) * page_size
             rows = self.conn.execute(
-                "SELECT * FROM admin_logs ORDER BY created_at DESC LIMIT ? OFFSET ?",
+                "SELECT * FROM admin_logs ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?",
                 (page_size, offset),
             ).fetchall()
         return [dict(r) for r in rows], total
 
     def cleanup_admin_logs(self, before_days: int) -> tuple[list[dict], int]:
         cutoff = now_ts() - before_days * 86400
-        with self.lock:
+        with self._transaction():
             rows = self.conn.execute(
                 "SELECT * FROM admin_logs WHERE created_at < ? ORDER BY created_at",
                 (cutoff,),
@@ -576,7 +627,6 @@ class Database:
                 "DELETE FROM admin_logs WHERE created_at < ?", (cutoff,)
             )
             deleted = cursor.rowcount
-            self.conn.commit()
         return exported, deleted
 
     # ---- default data seeding --------------------------------------------
@@ -586,38 +636,30 @@ class Database:
         if not DEFAULT_ICONS_DIR.is_dir():
             return
         for entry in DEFAULT_ICONS_DIR.iterdir():
-            if not entry.is_file():
+            if not entry.is_file() or entry.is_symlink():
                 continue
             try:
                 content = entry.read_bytes()
-                mime_guess, _ = mimetypes.guess_type(entry.name)
-                mime = mime_guess or "application/octet-stream"
-                ext = normalize_ext(entry.suffix)
-                self.store_asset(
-                    content, mime, ext, source_url=f"default_icons/{entry.name}"
-                )
-            except Exception:
+                self.store_asset(content, source_url=f"default_icons/{entry.name}")
+            except (OSError, ValueError):
                 pass
 
     def seed_user_default_data(self, user_id: str) -> None:
         """If the user has no stored data yet, insert default bookmarks."""
-        existing = self.get_storage(user_id, "local", ["MyLocalNewTabData"])
-        if existing:
-            return  # user already has data
+        existing, version = self.get_versioned_storage(user_id, "local", [DATA_KEY])
+        if existing or version:
+            return
 
         bookmarks = []
         for bm in DEFAULT_BOOKMARKS:
             icon_file = DEFAULT_ICONS_DIR / bm["file"]
             icon_path = ""
-            if icon_file.is_file():
+            if icon_file.is_file() and not icon_file.is_symlink():
                 try:
                     content = icon_file.read_bytes()
-                    mime_guess, _ = mimetypes.guess_type(bm["file"])
-                    mime = mime_guess or "application/octet-stream"
-                    ext = normalize_ext(icon_file.suffix)
-                    record = self.store_asset(content, mime, ext)
+                    record = self.store_asset(content, source_url=f"default_icons/{bm['file']}")
                     icon_path = f"/assets/{record['id']}.{record['ext']}"
-                except Exception:
+                except (OSError, ValueError):
                     pass
             bookmarks.append(
                 {
@@ -664,11 +706,51 @@ class Database:
                 result[row["key"]] = None
         return result
 
-    def set_storage(self, user_id: str, area: str, items: dict[str, Any]) -> None:
+    def _storage_version(self, user_id: str) -> int:
+        row = self.conn.execute(
+            "SELECT version FROM storage_versions WHERE user_id = ?", (user_id,)
+        ).fetchone()
+        return row["version"] if row else 0
+
+    def _check_storage_write(self, user_id: str, expected_version: int | None = None) -> None:
+        row = self.conn.execute(
+            "SELECT COALESCE(v.version, 0) AS version FROM users u "
+            "LEFT JOIN storage_versions v ON v.user_id = u.id WHERE u.id = ?",
+            (user_id,),
+        ).fetchone()
+        if row is None:
+            raise RequestError(HTTPStatus.UNAUTHORIZED, "账户已不存在")
+        if expected_version is not None and expected_version != row["version"]:
+            raise VersionConflict(row["version"])
+
+    def _bump_version(self, user_id: str) -> int:
+        self.conn.execute(
+            "INSERT INTO storage_versions (user_id, version) VALUES (?, 1) "
+            "ON CONFLICT(user_id) DO UPDATE SET version = version + 1", (user_id,)
+        )
+        return self._storage_version(user_id)
+
+    def get_versioned_storage(
+        self, user_id: str, area: str, keys: list[str] | None
+    ) -> tuple[dict[str, Any], int]:
+        with self._transaction(write=False):
+            return self.get_storage(user_id, area, keys), self._storage_version(user_id)
+
+    def set_storage(
+        self, user_id: str, area: str, items: dict[str, Any],
+        expected_version: int | None = None, *, replace: bool = False,
+    ) -> int:
         ts = now_ts()
-        with self.lock:
+        with self._transaction():
+            self._check_storage_write(user_id, expected_version)
+            if area == "local":
+                self.create_storage_backup(user_id)
+            if replace:
+                self.conn.execute(
+                    "DELETE FROM storage WHERE user_id = ? AND area = ?", (user_id, area)
+                )
             for key, value in items.items():
-                payload = json.dumps(value, ensure_ascii=False)
+                payload = json.dumps(value, ensure_ascii=False, allow_nan=False)
                 self.conn.execute(
                     """
                     INSERT INTO storage(user_id, area, key, value, updated_at)
@@ -679,93 +761,72 @@ class Database:
                     """,
                     (user_id, area, key, payload, ts),
                 )
-            self.conn.commit()
+            return self._bump_version(user_id)
 
-    def remove_storage(self, user_id: str, area: str, keys: list[str]) -> None:
-        if not keys:
-            return
-        placeholders = ",".join("?" for _ in keys)
-        with self.lock:
-            self.conn.execute(
-                f"DELETE FROM storage WHERE user_id = ? AND area = ? AND key IN ({placeholders})",
-                [user_id, area, *keys],
+    def remove_storage(self, user_id: str, area: str, keys: list[str]) -> int:
+        with self._transaction():
+            self._check_storage_write(user_id)
+            if area == "local" and keys:
+                self.create_storage_backup(user_id)
+            self.conn.executemany(
+                "DELETE FROM storage WHERE user_id = ? AND area = ? AND key = ?",
+                ((user_id, area, key) for key in keys),
             )
-            self.conn.commit()
+            return self._bump_version(user_id)
 
     def store_asset(
         self,
         content: bytes,
-        mime: str,
-        ext: str,
         source_url: str = "",
-    ) -> dict[str, str]:
+        *,
+        asset_id: str | None = None,
+    ) -> dict[str, Any]:
+        mime = bitmap_mime(content)
+        if not mime or len(content) > DEFAULT_REMOTE_ASSET_MAX_BYTES:
+            raise ValueError("不支持的图片格式或大小")
+        ext = EXT_BY_MIME[mime]
         digest = hashlib.sha256(content).hexdigest()
-        with self.lock:
+        with self._transaction():
             existed = self.conn.execute(
-                "SELECT id, ext, mime, sha256 FROM assets WHERE sha256 = ?",
+                "SELECT id FROM assets WHERE sha256 = ?",
                 (digest,),
             ).fetchone()
             if existed:
-                return {
-                    "id": existed["id"],
-                    "ext": existed["ext"],
-                    "mime": existed["mime"],
-                    "sha256": existed["sha256"],
-                }
+                asset_id = existed["id"]
+                self.conn.execute("UPDATE assets SET created_at = ? WHERE id = ?", (now_ts(), asset_id))
+            else:
+                if not asset_id or self.conn.execute(
+                    "SELECT 1 FROM assets WHERE id = ?", (asset_id,)
+                ).fetchone():
+                    asset_id = uuid4().hex
+                self.conn.execute(
+                    """
+                    INSERT INTO assets(id, ext, mime, content, sha256, source_url, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (asset_id, ext, mime, content, digest, source_url, now_ts()),
+                )
+            return {"id": asset_id, "ext": ext, "mime": mime, "sha256": digest, "created": not existed}
 
-            asset_id = uuid4().hex
-            self.conn.execute(
-                """
-                INSERT INTO assets(id, ext, mime, content, sha256, source_url, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
-                """,
-                (asset_id, ext, mime, content, digest, source_url, now_ts()),
-            )
-            self.conn.commit()
-            return {"id": asset_id, "ext": ext, "mime": mime, "sha256": digest}
-
-    def import_asset(
-        self,
-        asset_id: str,
-        content: bytes,
-        mime: str,
-        ext: str,
-    ) -> bool:
-        """Import an asset preserving its original ID.
-
-        Uses INSERT OR REPLACE on the primary key.  If a *different* row with
-        the same sha256 already exists (UNIQUE constraint), that old row is
-        deleted first so the imported ID wins — this keeps data.json
-        references intact.
-
-        Returns True if a row was actually written, False if skipped (same id
-        and same content already present).
-        """
-        digest = hashlib.sha256(content).hexdigest()
-        with self.lock:
-            # Fast path: exact same id + content already present
-            existing_by_id = self.conn.execute(
-                "SELECT sha256 FROM assets WHERE id = ?", (asset_id,)
-            ).fetchone()
-            if existing_by_id and existing_by_id["sha256"] == digest:
-                return False  # identical, skip
-
-            # Remove any OTHER row that owns the same sha256 to avoid
-            # UNIQUE-constraint violation on insert.
-            self.conn.execute(
-                "DELETE FROM assets WHERE sha256 = ? AND id != ?",
-                (digest, asset_id),
-            )
-
-            self.conn.execute(
-                """
-                INSERT OR REPLACE INTO assets(id, ext, mime, content, sha256, source_url, created_at)
-                VALUES (?, ?, ?, ?, ?, '', ?)
-                """,
-                (asset_id, ext, mime, content, digest, now_ts()),
-            )
-            self.conn.commit()
-            return True
+    def import_storage(self, user_id: str, items: dict, assets, mode: str) -> tuple[int, int]:
+        with self._transaction():
+            mapping = {}
+            imported = 0
+            for asset_id, content in assets:
+                record = self.store_asset(content, asset_id=asset_id)
+                mapping[asset_id] = record["id"]
+                imported += record["created"]
+            sanitize_import(items, mapping)
+            if mode == "merge":
+                existing = self.get_storage(user_id, "local", None)
+                if DATA_KEY in items:
+                    items[DATA_KEY] = merge_tab_data(existing.get(DATA_KEY), items[DATA_KEY])
+                if SETTINGS_KEY in items:
+                    settings = existing.get(SETTINGS_KEY)
+                    if isinstance(settings, dict):
+                        items[SETTINGS_KEY] = {**settings, **items[SETTINGS_KEY]}
+            version = self.set_storage(user_id, "local", items, replace=mode == "overwrite")
+            return imported, version
 
     def get_asset(self, asset_id: str) -> sqlite3.Row | None:
         with self.lock:
@@ -774,86 +835,48 @@ class Database:
                 (asset_id,),
             ).fetchone()
 
-    def cleanup_unused_assets(self, active_ids: list[str], grace_days: int = 30) -> int:
-        """Delete assets not in active_ids and older than grace_days."""
-        if not active_ids:
-            # If no active IDs provided, only clean very old orphans
-            grace_days = max(grace_days, 90)
-        cutoff = now_ts() - grace_days * 86400
-        with self.lock:
-            if active_ids:
-                placeholders = ",".join("?" for _ in active_ids)
-                cursor = self.conn.execute(
-                    f"""DELETE FROM assets
-                       WHERE id NOT IN ({placeholders})
-                       AND created_at < ?""",
-                    [*active_ids, cutoff],
-                )
-            else:
-                cursor = self.conn.execute(
-                    "DELETE FROM assets WHERE created_at < ?",
+    def cleanup_unused_assets(self, grace_days: int = 30) -> int:
+        cutoff = max(0, now_ts() - grace_days * 86400)
+        with self._transaction():
+            if self._migration_pending():
+                return 0
+            protected = set()
+            for row in self.conn.execute(
+                "SELECT value FROM storage UNION ALL SELECT snapshot FROM storage_backups"
+            ):
+                protected.update(match[1].lower() for match in ASSET_REFERENCE.finditer(row[0]))
+            if DEFAULT_ICONS_DIR.is_dir():
+                for entry in DEFAULT_ICONS_DIR.iterdir():
+                    if entry.is_file() and not entry.is_symlink():
+                        digest = hashlib.sha256(entry.read_bytes()).hexdigest()
+                        record = self.conn.execute(
+                            "SELECT id FROM assets WHERE sha256 = ?", (digest,)
+                        ).fetchone()
+                        if record:
+                            protected.add(record["id"])
+            stale = [
+                (row["id"],)
+                for row in self.conn.execute(
+                    "SELECT id FROM assets WHERE created_at < ? AND source_url NOT GLOB 'default_icons/*'",
                     (cutoff,),
                 )
-            deleted = cursor.rowcount
-            if deleted > 0:
-                self.conn.commit()
-                # Reclaim disk space after large deletions
-                try:
-                    self.conn.execute("PRAGMA incremental_vacuum")
-                except Exception:
-                    pass
-            return deleted
-
-    def auto_cleanup_stale_assets(self, max_age_days: int = 30) -> int:
-        """Startup cleanup: remove assets older than max_age_days that are not
-        referenced in any storage value."""
-        with self.lock:
-            # Collect all asset IDs referenced in storage values
-            rows = self.conn.execute(
-                "SELECT value FROM storage WHERE area = 'local'"
-            ).fetchall()
-        referenced_ids: set[str] = set()
-        asset_pattern = re.compile(r"/assets/([0-9a-f]{32})", re.IGNORECASE)
-        for row in rows:
-            for m in asset_pattern.finditer(row["value"] or ""):
-                referenced_ids.add(m.group(1))
-        cutoff = now_ts() - max_age_days * 86400
-        with self.lock:
-            if referenced_ids:
-                placeholders = ",".join("?" for _ in referenced_ids)
-                cursor = self.conn.execute(
-                    f"""DELETE FROM assets
-                       WHERE id NOT IN ({placeholders})
-                       AND created_at < ?""",
-                    [*referenced_ids, cutoff],
-                )
-            else:
-                cursor = self.conn.execute(
-                    "DELETE FROM assets WHERE created_at < ?",
-                    (cutoff,),
-                )
-            deleted = cursor.rowcount
-            if deleted > 0:
-                self.conn.commit()
-                try:
-                    self.conn.execute("PRAGMA incremental_vacuum")
-                except Exception:
-                    pass
-            return deleted
-
-    # ---- change-triggered backup & auto-restore -------------------------
+                if row["id"] not in protected
+            ]
+            return self.conn.executemany("DELETE FROM assets WHERE id = ?", stale).rowcount
 
     def create_storage_backup(self, user_id: str) -> bool:
         """Snapshot all storage rows for a user and save as a backup.
         Returns True if a backup was actually created (data changed or no prior backup).
         """
-        all_data = self.get_storage(user_id, "local", None)
-        snapshot = json.dumps(all_data, ensure_ascii=False, sort_keys=True)
-        ts = now_ts()
-        with self.lock:
+        with self._transaction():
+            all_data = self.get_storage(user_id, "local", None)
+            if not all_data and not self._storage_version(user_id):
+                return False
+            snapshot = json.dumps(all_data, ensure_ascii=False, sort_keys=True)
+            ts = now_ts()
             # Check if the latest backup is identical (skip if unchanged)
             last = self.conn.execute(
-                "SELECT snapshot FROM storage_backups WHERE user_id = ? ORDER BY created_at DESC LIMIT 1",
+                "SELECT snapshot FROM storage_backups WHERE user_id = ? ORDER BY created_at DESC, id DESC LIMIT 1",
                 (user_id,),
             ).fetchone()
             if last and last["snapshot"] == snapshot:
@@ -869,95 +892,13 @@ class Database:
                 WHERE user_id = ? AND id NOT IN (
                     SELECT id FROM storage_backups
                     WHERE user_id = ?
-                    ORDER BY created_at DESC
+                    ORDER BY created_at DESC, id DESC
                     LIMIT ?
                 )
                 """,
                 (user_id, user_id, BACKUP_MAX_PER_USER),
             )
-            self.conn.commit()
         return True
-
-    def count_storage_backups(self, user_id: str) -> int:
-        """Return the number of backups for a user."""
-        with self.lock:
-            row = self.conn.execute(
-                "SELECT COUNT(*) AS cnt FROM storage_backups WHERE user_id = ?",
-                (user_id,),
-            ).fetchone()
-            return row["cnt"] if row else 0
-
-    def _is_default_data(self, data: dict[str, Any] | None) -> bool:
-        """Check if storage data looks like a freshly-seeded default dataset.
-
-        Default data has:
-        - Only MyLocalNewTabData key (possibly with MyLocalNewTabSettings)
-        - A single category named '常用'
-        - Only bookmarks whose URLs match DEFAULT_BOOKMARK_URLS
-        """
-        if not data or not isinstance(data, dict):
-            return True  # empty = default
-        tab_data = data.get("MyLocalNewTabData")
-        if not tab_data or not isinstance(tab_data, dict):
-            return True
-        categories = tab_data.get("categories")
-        if not isinstance(categories, list):
-            return True
-        # More than 1 category means user customised
-        if len(categories) != 1:
-            return False
-        cat = categories[0]
-        if not isinstance(cat, dict):
-            return True
-        # Category must be named '常用' (default seed name)
-        if cat.get("name") != "常用":
-            return False
-        bookmarks = cat.get("bookmarks")
-        if not isinstance(bookmarks, list):
-            return True
-        # Empty bookmarks also counts as default/lost
-        if not bookmarks:
-            return True
-        # All bookmark URLs must be in the default set
-        bm_urls = {bm.get("url") for bm in bookmarks if isinstance(bm, dict)}
-        return bm_urls <= DEFAULT_BOOKMARK_URLS
-
-    def auto_restore_if_data_lost(
-        self, user_id: str, current_data: dict[str, Any]
-    ) -> dict[str, Any] | None:
-        """If the user has >= BACKUP_MAX_PER_USER backups and current data is
-        default/empty, this is abnormal data loss. Auto-restore from the most
-        recent backup and return the restored data.
-        Returns None if no restore was needed."""
-        if not self._is_default_data(current_data):
-            return None
-        backup_count = self.count_storage_backups(user_id)
-        if backup_count < BACKUP_MAX_PER_USER:
-            return None  # not enough history, could be a new user
-        # Data looks like default but user had real data before — data loss!
-        with self.lock:
-            latest = self.conn.execute(
-                "SELECT id, snapshot FROM storage_backups WHERE user_id = ? ORDER BY created_at DESC LIMIT 1",
-                (user_id,),
-            ).fetchone()
-        if not latest:
-            return None
-        snapshot = json.loads(latest["snapshot"])
-        # Verify the backup itself is not default data
-        if self._is_default_data(snapshot):
-            return None
-        # Restore: clear current storage and write snapshot
-        with self.lock:
-            self.conn.execute(
-                "DELETE FROM storage WHERE user_id = ? AND area = 'local'",
-                (user_id,),
-            )
-            self.conn.commit()
-        self.set_storage(user_id, "local", snapshot)
-        print(
-            f"Auto-restore: recovered data for user {user_id} from backup #{latest['id']}"
-        )
-        return snapshot
 
     def list_storage_backups(
         self, user_id: str, limit: int = 24
@@ -966,34 +907,23 @@ class Database:
         with self.lock:
             rows = self.conn.execute(
                 "SELECT id, user_id, area, created_at FROM storage_backups "
-                "WHERE user_id = ? ORDER BY created_at DESC LIMIT ?",
+                "WHERE user_id = ? ORDER BY created_at DESC, id DESC LIMIT ?",
                 (user_id, limit),
             ).fetchall()
         return [dict(r) for r in rows]
 
-    def restore_storage_backup(self, user_id: str, backup_id: int) -> bool:
-        """Restore a user's storage from a backup snapshot.
-        Creates a new backup of current data before restoring.
-        Returns True on success."""
-        with self.lock:
+    def restore_storage_backup(self, user_id: str, backup_id: int) -> int | None:
+        with self._transaction():
             row = self.conn.execute(
-                "SELECT snapshot FROM storage_backups WHERE id = ? AND user_id = ?",
+                "SELECT snapshot FROM storage_backups WHERE id = ? AND user_id = ? AND area = 'local'",
                 (backup_id, user_id),
             ).fetchone()
-        if not row:
-            return False
-        snapshot = json.loads(row["snapshot"])
-        # Create a safety backup of current data before restoring
-        self.create_storage_backup(user_id)
-        # Clear current storage and write snapshot
-        with self.lock:
-            self.conn.execute(
-                "DELETE FROM storage WHERE user_id = ? AND area = 'local'",
-                (user_id,),
-            )
-            self.conn.commit()
-        self.set_storage(user_id, "local", snapshot)
-        return True
+            if not row:
+                return None
+            snapshot = json.loads(row["snapshot"])
+            if not isinstance(snapshot, dict):
+                raise ValueError("备份数据无效")
+            return self.set_storage(user_id, "local", snapshot, replace=True)
 
     def backup_all_users(self) -> int:
         """Create backups for all users. Returns count of backups created."""
@@ -1008,100 +938,425 @@ class Database:
         return count
 
 
-def fetch_remote_binary(url: str, max_bytes: int) -> tuple[bytes, str, str]:
-    parsed = urllib.parse.urlparse(url)
-    if parsed.scheme not in ("http", "https"):
-        raise ValueError("只允许 http/https 地址")
+def sanitize_import(value: Any, mapping: dict[str, str], field: str = "") -> None:
+    if isinstance(value, dict):
+        value.pop("customDomain", None)
+        for key, item in value.items():
+            is_image = key in ("icon", "MyLocalNewTabBgImage", "background") or (
+                field == "background" and key == "image"
+            )
+            if is_image and isinstance(item, str) and mapping:
+                value[key] = ASSET_REFERENCE.sub(
+                    lambda match: "/assets/" + mapping.get(match[1].lower(), match[1]), item, count=1
+                )
+            elif isinstance(item, (dict, list)):
+                sanitize_import(item, mapping, key)
+    elif isinstance(value, list):
+        for item in value:
+            sanitize_import(item, mapping)
 
-    import ssl
 
-    ssl_ctx = ssl.create_default_context()
+def bookmark_url_key(node: dict) -> str:
+    value = node.get("url") or node.get("target") or ""
+    if not isinstance(value, str):
+        raise ValueError("书签地址无效")
+    value = value.strip()
+    if not value or value[0] in "/?#" or re.search(r"[\x00-\x1f\\]", value):
+        return ""
+    parsed = urllib.parse.urlsplit(value if "://" in value else "https://" + value)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname or parsed.username is not None:
+        return ""
+    host = parsed.hostname.encode("idna").decode("ascii")
+    if ":" in host:
+        host = f"[{host}]"
+    if parsed.port is not None:
+        host += f":{parsed.port}"
+    origin = normalized_origin(f"{parsed.scheme}://{host}")
+    if not origin:
+        return ""
+    return origin + urllib.parse.urlunsplit(("", "", parsed.path or "/", parsed.query, parsed.fragment))
 
-    req = urllib.request.Request(
-        url,
-        method="GET",
-        headers={
-            "User-Agent": "Mozilla/5.0 (compatible; WebNav/1.0)",
-            "Accept": "image/*,*/*;q=0.8",
-            "Accept-Encoding": "identity",
-        },
+
+def merge_tab_data(current: dict | None, incoming: dict) -> dict:
+    base = current if isinstance(current, dict) else {}
+    categories = base.get("categories", [])
+    result = {**base, **incoming, "categories": categories}
+    by_id = {}
+    by_name = {}
+    used_ids = set()
+    urls = {}
+
+    def unique_id(raw_id: Any, prefix: str) -> str:
+        candidate = raw_id if isinstance(raw_id, str) else ""
+        while not candidate or candidate in used_ids:
+            candidate = f"{prefix}_{uuid4().hex[:12]}"
+        used_ids.add(candidate)
+        return candidate
+
+    def index_nodes(nodes: list, known: set) -> None:
+        for node in nodes:
+            used_ids.add(node.get("id"))
+            if node.get("type") == "folder":
+                index_nodes(node.get("children", []), known)
+            elif url := bookmark_url_key(node):
+                known.add(url)
+
+    def merge_nodes(target: list, nodes: list, known: set) -> None:
+        folders = {
+            folder.get("title"): folder for folder in target if folder.get("type") == "folder"
+        }
+        for node in nodes:
+            if node.get("type") == "folder":
+                title = node.get("title", "")
+                folder = folders.get(title)
+                children = folder.setdefault("children", []) if folder else []
+                merge_nodes(children, node.get("children", []), known)
+                if folder is None and (children or not node.get("children")):
+                    folder = {**node, "id": unique_id(node.get("id"), "folder"), "children": children}
+                    target.append(folder)
+                    folders[title] = folder
+                continue
+            url = bookmark_url_key(node)
+            if not url or url in known:
+                continue
+            known.add(url)
+            target.append({**node, "id": unique_id(node.get("id"), "bm")})
+
+    for category in categories:
+        category_id = category["id"] = unique_id(category.get("id"), "cat")
+        by_id[category_id] = category
+        by_name[category.get("name", "").strip().casefold()] = category
+        urls[category_id] = set()
+        index_nodes(category.setdefault("bookmarks", []), urls[category_id])
+
+    imported_active = None
+    for category in incoming.get("categories", []):
+        source_id = category.get("id")
+        if not isinstance(source_id, str):
+            source_id = None
+        name = category.get("name", "").strip().casefold()
+        target = by_id.get(source_id) or (by_name.get(name) if name else None)
+        if target is None:
+            target = {**category, "id": unique_id(source_id, "cat"), "bookmarks": []}
+            categories.append(target)
+            by_id[target["id"]] = target
+            by_name[name] = target
+            urls[target["id"]] = set()
+        if source_id == incoming.get("activeCategory"):
+            imported_active = target["id"]
+        merge_nodes(target["bookmarks"], category.get("bookmarks", []), urls[target["id"]])
+    result["activeCategory"] = (
+        base.get("activeCategory") if base.get("activeCategory") in by_id
+        else imported_active or next(iter(by_id), None)
     )
-    with urllib.request.urlopen(
-        req, timeout=REMOTE_FETCH_TIMEOUT_SECONDS, context=ssl_ctx
-    ) as resp:
-        content_type = split_content_type(resp.headers.get("Content-Type"))
-        chunks: list[bytes] = []
-        size = 0
-        while True:
-            chunk = resp.read(64 * 1024)
-            if not chunk:
-                break
-            size += len(chunk)
-            if size > max_bytes:
-                raise ValueError(f"远程文件超过限制（>{max_bytes} bytes）")
-            chunks.append(chunk)
-        body = b"".join(chunks)
-        if not body:
-            raise ValueError("远程文件为空")
-        final_url = resp.geturl() or url
-        return body, content_type, final_url
+    return result
+
+
+def finite_number(text: str) -> float:
+    number = float(text)
+    if not math.isfinite(number):
+        raise ValueError("JSON 数值无效")
+    return number
+
+
+def parse_json_object(body: bytes) -> dict:
+    try:
+        value = json.loads(body.decode("utf-8"), parse_constant=finite_number, parse_float=finite_number)
+        if isinstance(value, dict):
+            return value
+    except (ValueError, RecursionError):
+        pass
+    raise RequestError(HTTPStatus.BAD_REQUEST, "无效的 JSON 对象")
+
+
+def read_archive(archive: zipfile.ZipFile):
+    entries = archive.infolist()
+    if len(entries) > MAX_ZIP_ASSETS + 2:
+        raise RequestError(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, "ZIP 条目过多")
+    declared = 0
+    total = 0
+    data_file = None
+    assets = {}
+    for entry in entries:
+        declared += entry.file_size
+        if entry.file_size > MAX_ZIP_FILE_BYTES or declared > MAX_ZIP_TOTAL_BYTES:
+            raise RequestError(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, "ZIP 解压大小超限")
+        if entry.flag_bits & 1 or entry.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+            raise ValueError("不支持的 ZIP 压缩格式")
+        if entry.filename == "data.json" and data_file is None:
+            data_file = entry
+        elif entry.filename == "assets/" and entry.is_dir():
+            continue
+        else:
+            match = re.fullmatch(
+                r"assets/([0-9a-f]{32})\.(?:png|jpe?g|webp|gif|ico|avif)", entry.filename, re.I
+            )
+            if not match or match[1].lower() in assets:
+                raise ValueError("ZIP 条目无效或重复")
+            assets[match[1].lower()] = entry
+    if len(assets) > MAX_ZIP_ASSETS:
+        raise RequestError(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, "ZIP 资产过多")
+    if data_file is None:
+        raise ValueError("缺少 data.json")
+
+    def read_entry(entry: zipfile.ZipInfo) -> bytes:
+        nonlocal total
+        content = io.BytesIO()
+        with archive.open(entry) as source:
+            while chunk := source.read(64 * 1024):
+                total += len(chunk)
+                if total > MAX_ZIP_TOTAL_BYTES or content.tell() + len(chunk) > MAX_ZIP_FILE_BYTES:
+                    raise RequestError(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, "ZIP 解压大小超限")
+                content.write(chunk)
+        return content.getvalue()
+
+    raw = parse_json_object(read_entry(data_file))
+    return raw, ((asset_id, read_entry(entry)) for asset_id, entry in assets.items())
+
+
+DNS_SLOTS = threading.BoundedSemaphore(16)
+
+
+def remaining_time(deadline: float) -> float:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError
+    return remaining
+
+
+def public_ip(address: str) -> bool:
+    parsed = ipaddress.ip_address(address)
+    if isinstance(parsed, ipaddress.IPv6Address):
+        if parsed.ipv4_mapped:
+            return public_ip(str(parsed.ipv4_mapped))
+        if parsed.is_site_local or parsed.sixtofour or parsed.teredo or parsed.scope_id:
+            return False
+        if parsed in ipaddress.ip_network("64:ff9b::/96"):
+            return False
+    return (
+        parsed.is_global and not parsed.is_multicast and not parsed.is_reserved
+        and not parsed.is_loopback and not parsed.is_link_local and not parsed.is_unspecified
+        and str(parsed) != "168.63.129.16"
+    )
+
+
+def resolve_public_addresses(host: str, port: int, deadline: float) -> list:
+    result = Future()
+
+    def resolve() -> None:
+        try:
+            result.set_result(socket.getaddrinfo(host, port, type=socket.SOCK_STREAM))
+        except Exception as error:
+            result.set_exception(error)
+        finally:
+            DNS_SLOTS.release()
+
+    if not DNS_SLOTS.acquire(timeout=remaining_time(deadline)):
+        raise TimeoutError
+    threading.Thread(target=resolve, daemon=True).start()
+    addresses = result.result(timeout=remaining_time(deadline))
+    if not addresses or not all(public_ip(item[4][0]) for item in addresses):
+        raise RequestError(HTTPStatus.BAD_REQUEST, "不允许的远程地址")
+    return addresses
+
+
+def connect_pinned(host: str, port: int, secure: bool, deadline: float) -> socket.socket:
+    addresses = resolve_public_addresses(host, port, deadline)
+    for family, kind, protocol, _, address in addresses:
+        connection = socket.socket(family, kind, protocol)
+        try:
+            connection.settimeout(remaining_time(deadline))
+            connection.connect(address)
+            if secure:
+                context = ssl.create_default_context()
+                connection.settimeout(remaining_time(deadline))
+                connection = context.wrap_socket(connection, server_hostname=host)
+            return connection
+        except OSError:
+            connection.close()
+    raise OSError
+
+
+class DeadlineReader(io.RawIOBase):
+    def __init__(self, connection: socket.socket, deadline: float) -> None:
+        self.connection = connection
+        self.deadline = deadline
+
+    def makefile(self, _mode: str) -> io.BufferedReader:
+        return io.BufferedReader(self)
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, buffer) -> int:
+        self.connection.settimeout(remaining_time(self.deadline))
+        return self.connection.recv_into(buffer)
+
+
+def fetch_remote(url: str, max_bytes: int, accept: str) -> tuple[bytes, str, str, str]:
+    deadline = time.monotonic() + REMOTE_FETCH_TIMEOUT_SECONDS
+    try:
+        for hop in range(MAX_REDIRECTS + 1):
+            if not url or len(url) > 8192 or re.search(r"[\x00-\x20\x7f\\]", url):
+                raise ValueError
+            parsed = urllib.parse.urlsplit(url)
+            if (parsed.scheme not in ("http", "https") or not parsed.hostname
+                    or parsed.username is not None or "%" in parsed.netloc):
+                raise ValueError
+            host = parsed.hostname.encode("idna").decode("ascii")
+            secure = parsed.scheme == "https"
+            port = parsed.port if parsed.port is not None else (443 if secure else 80)
+            if not port:
+                raise ValueError
+            authority = f"[{host}]" if ":" in host else host
+            if parsed.port is not None:
+                authority += f":{port}"
+            target = parsed.path or "/"
+            if parsed.query:
+                target += "?" + parsed.query
+            target = urllib.parse.quote(target, safe="/%?&=;:+@!$'()*,-._~")
+            with connect_pinned(host, port, secure, deadline) as connection:
+                client = http.client.HTTPConnection(host, port)
+                client.auto_open = False
+                client.sock = connection
+                connection.settimeout(remaining_time(deadline))
+                client.request("GET", target, headers={
+                    "Host": authority, "User-Agent": "Mozilla/5.0 (compatible; WebNav/1.0)",
+                    "Accept": accept, "Accept-Encoding": "identity", "Connection": "close",
+                })
+                with http.client.HTTPResponse(DeadlineReader(connection, deadline)) as response:
+                    response.begin()
+                    if response.status in (301, 302, 303, 307, 308):
+                        location = response.getheader("Location")
+                        if hop == MAX_REDIRECTS:
+                            raise RequestError(HTTPStatus.BAD_GATEWAY, "远程重定向次数超限")
+                        if not location:
+                            raise RequestError(HTTPStatus.BAD_GATEWAY, "远程重定向地址缺失")
+                        url = urllib.parse.urljoin(url, location)
+                        continue
+                    if not 200 <= response.status < 300:
+                        raise RequestError(HTTPStatus.BAD_GATEWAY, "远程服务返回错误")
+                    if response.length is not None and response.length > max_bytes:
+                        raise RequestError(HTTPStatus.BAD_REQUEST, "远程文件超过大小限制")
+                    body = io.BytesIO()
+                    while chunk := response.read1(min(65536, max_bytes + 1 - body.tell())):
+                        body.write(chunk)
+                        if body.tell() > max_bytes:
+                            raise RequestError(HTTPStatus.BAD_REQUEST, "远程文件超过大小限制")
+                    if not body.tell():
+                        raise RequestError(HTTPStatus.BAD_GATEWAY, "远程响应为空")
+                    if response.length:
+                        raise RequestError(HTTPStatus.BAD_GATEWAY, "远程响应不完整")
+                    mime = split_content_type(response.getheader("Content-Type"))
+                    charset = response.headers.get_content_charset() or "utf-8"
+                    return body.getvalue(), mime, url, charset
+    except ValueError:
+        raise RequestError(HTTPStatus.BAD_REQUEST, "远程地址无效") from None
+    except (OSError, http.client.HTTPException):
+        raise RequestError(HTTPStatus.BAD_GATEWAY, "远程请求失败") from None
+
+
+def remote_limit(requested: Any, maximum: int) -> int:
+    if type(requested) is not int or requested <= 0:
+        return maximum
+    return min(requested, maximum)
+
+
+def fetch_remote_binary(url: str, max_bytes: int) -> tuple[bytes, str, str]:
+    body, mime, final_url, _ = fetch_remote(url, max_bytes, "image/*")
+    return body, mime, final_url
 
 
 def fetch_remote_text(url: str, max_bytes: int) -> tuple[str, str, str]:
-    parsed = urllib.parse.urlparse(url)
-    if parsed.scheme not in ("http", "https"):
-        raise ValueError("只允许 http/https 地址")
-
-    import ssl
-
-    ssl_ctx = ssl.create_default_context()
-
-    req = urllib.request.Request(
-        url,
-        method="GET",
-        headers={
-            "User-Agent": "Mozilla/5.0 (compatible; WebNav/1.0)",
-            "Accept": (
-                "text/html,application/xhtml+xml,application/xml;q=0.9,"
-                "application/json;q=0.8,text/plain;q=0.7,*/*;q=0.5"
-            ),
-            "Accept-Encoding": "identity",
-        },
+    body, mime, final_url, charset = fetch_remote(
+        url, max_bytes, "text/html,application/xhtml+xml,application/xml,application/json,text/plain,*/*;q=0.5"
     )
-    with urllib.request.urlopen(
-        req, timeout=REMOTE_FETCH_TIMEOUT_SECONDS, context=ssl_ctx
-    ) as resp:
-        content_type_header = resp.headers.get("Content-Type")
-        content_type = split_content_type(content_type_header)
-        chunks: list[bytes] = []
-        size = 0
-        while True:
-            chunk = resp.read(64 * 1024)
-            if not chunk:
-                break
-            size += len(chunk)
-            if size > max_bytes:
-                raise ValueError(f"远程文本超过限制（>{max_bytes} bytes）")
-            chunks.append(chunk)
-        body = b"".join(chunks)
-        if not body:
-            raise ValueError("远程文本为空")
-        charset = resp.headers.get_content_charset() or "utf-8"
+    try:
+        text = body.decode(charset, errors="replace")
+    except (LookupError, ValueError):
+        text = body.decode("utf-8", errors="replace")
+    return text, mime, final_url
+
+
+def normalized_origin(value: str, *, referer: bool = False) -> str:
+    try:
+        if re.search(r"[\s\\\x00-\x1f\x7f]", value):
+            return ""
+        parsed = urllib.parse.urlsplit(value)
+        if parsed.scheme not in ("http", "https") or not parsed.hostname or "@" in parsed.netloc:
+            return ""
+        if not referer and (parsed.path or parsed.query or parsed.fragment or "?" in value or "#" in value):
+            return ""
+        host = parsed.hostname
+        if ":" in host:
+            if not re.fullmatch(r"\[[0-9a-fA-F:.]+\](?::[0-9]+)?", parsed.netloc):
+                return ""
+            host = f"[{ipaddress.IPv6Address(host).compressed}]"
+        elif len(host) > 254 or not all(
+            re.fullmatch(r"[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?", label)
+            for label in host.removesuffix(".").split(".")
+        ):
+            return ""
+        if parsed.netloc.endswith(":") or parsed.port == 0:
+            return ""
+        port = parsed.port
+        if port == (443 if parsed.scheme == "https" else 80):
+            port = None
+        return f"{parsed.scheme}://{host}" + (f":{port}" if port else "")
+    except ValueError:
+        return ""
+
+
+def allowed_origin(origin: str) -> bool:
+    origins = [entry.strip() for entry in os.environ.get("WEBNAV_CORS_ORIGINS", "").split(",")]
+    if re.fullmatch(r"chrome-extension://[a-z0-9_-]+", origin):
+        return origin in origins
+    normalized = normalized_origin(origin)
+    return bool(normalized) and any(normalized == normalized_origin(entry) for entry in origins)
+
+
+def trusted_proxy(address: str) -> bool:
+    for entry in os.environ.get("WEBNAV_TRUSTED_PROXIES", "").split(","):
+        if entry.strip():
+            try:
+                if ipaddress.ip_address(address) in ipaddress.ip_network(entry.strip(), strict=False):
+                    return True
+            except ValueError:
+                continue
+    return False
+
+
+class WebNavServer(ThreadingHTTPServer):
+    def __init__(self, *args, **kwargs):
+        self.slots = threading.BoundedSemaphore(64)
+        super().__init__(*args, **kwargs)
+
+    def process_request(self, request, client_address):
+        if not self.slots.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
         try:
-            text = body.decode(charset, errors="replace")
-        except LookupError:
-            text = body.decode("utf-8", errors="replace")
-        final_url = resp.geturl() or url
-        return text, content_type, final_url
+            super().process_request(request, client_address)
+        except Exception:
+            self.slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self.slots.release()
 
 
 class WebNavHandler(BaseHTTPRequestHandler):
     db: Database
     static_root: Path
     rate_limiter: LoginRateLimiter
+    timeout = SOCKET_TIMEOUT_SECONDS
 
-    def log_message(self, format: str, *args: Any) -> None:  # noqa: A003
-        super().log_message(format, *args)
+    def log_message(self, format: str, *args: Any) -> None:
+        line = format % args
+        super().log_message("%s", re.sub(r"\?[^ \t\r\n]*", "?[redacted]", line))
 
     def handle(self) -> None:
         try:
@@ -1114,6 +1369,17 @@ class WebNavHandler(BaseHTTPRequestHandler):
             super().handle_one_request()
         except (BrokenPipeError, ConnectionError, ConnectionResetError):
             self.close_connection = True
+        except RequestError as error:
+            self._send_error_json(error.status, str(error))
+        except VersionConflict as conflict:
+            self._send_json(HTTPStatus.CONFLICT, {
+                "ok": False, "code": "VERSION_CONFLICT",
+                "error": "数据已被其他窗口修改，请刷新后重试", "serverVersion": conflict.version,
+            })
+        except Exception:
+            self._headers_buffer = []
+            traceback.print_exc()
+            self._send_error_json(HTTPStatus.INTERNAL_SERVER_ERROR, "服务器内部错误")
 
     def finish(self) -> None:
         try:
@@ -1121,19 +1387,31 @@ class WebNavHandler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionError, ConnectionResetError, OSError):
             pass
 
+    def end_headers(self) -> None:
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "no-referrer")
+        if getattr(self, "path", "").startswith("/assets/"):
+            self.send_header("Content-Security-Policy", "default-src 'none'; sandbox")
+        self._add_cors_headers()
+        super().end_headers()
+
     def _add_cors_headers(self) -> None:
-        origin = self.headers.get("Origin", "*")
+        self.send_header("Vary", "Origin")
+        origin = getattr(self, "headers", {}).get("Origin", "")
+        if not allowed_origin(origin):
+            return
         self.send_header("Access-Control-Allow-Origin", origin)
+        self.send_header("Access-Control-Allow-Credentials", "true")
         self.send_header(
             "Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS"
         )
-        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type, X-CSRF-Token, X-Admin-Token")
         self.send_header("Access-Control-Max-Age", "86400")
 
     def do_OPTIONS(self) -> None:  # noqa: N802
         try:
             self.send_response(HTTPStatus.NO_CONTENT)
-            self._add_cors_headers()
             self.send_header("Content-Length", "0")
             self.end_headers()
         except (BrokenPipeError, ConnectionError, OSError):
@@ -1163,6 +1441,7 @@ class WebNavHandler(BaseHTTPRequestHandler):
         self._handle_static(parsed.path, parsed)
 
     def do_POST(self) -> None:  # noqa: N802
+        self._check_write()
         parsed = urllib.parse.urlparse(self.path)
 
         if parsed.path == "/api/setup/init":
@@ -1205,7 +1484,7 @@ class WebNavHandler(BaseHTTPRequestHandler):
             self._handle_export()
             return
         if parsed.path == "/api/import":
-            self._handle_import()
+            self._handle_import(parsed)
             return
         if parsed.path.startswith("/api/admin/"):
             self._route_admin_post(parsed)
@@ -1213,6 +1492,7 @@ class WebNavHandler(BaseHTTPRequestHandler):
         self._send_error_json(HTTPStatus.NOT_FOUND, "接口不存在")
 
     def do_PUT(self) -> None:  # noqa: N802
+        self._check_write()
         parsed = urllib.parse.urlparse(self.path)
         if parsed.path.startswith("/api/admin/"):
             self._route_admin_put(parsed)
@@ -1220,38 +1500,65 @@ class WebNavHandler(BaseHTTPRequestHandler):
         self._send_error_json(HTTPStatus.NOT_FOUND, "接口不存在")
 
     def do_DELETE(self) -> None:  # noqa: N802
+        self._check_write()
         parsed = urllib.parse.urlparse(self.path)
         if parsed.path.startswith("/api/admin/"):
             self._route_admin_delete(parsed)
             return
         self._send_error_json(HTTPStatus.NOT_FOUND, "接口不存在")
 
-    def _read_body(self) -> bytes:
+    def _check_write(self) -> None:
+        expected = self._absolute_url("")
+        for name in ("Origin", "Referer", "Host", "Content-Length", "Content-Type", "X-CSRF-Token"):
+            if len(self.headers.get_all(name, [])) > 1:
+                raise RequestError(HTTPStatus.BAD_REQUEST, "请求头重复")
+        if "Transfer-Encoding" in self.headers:
+            raise RequestError(HTTPStatus.BAD_REQUEST, "不支持此请求编码")
+        origin = self.headers.get("Origin")
+        referer = self.headers.get("Referer")
+        if origin is not None:
+            if normalized_origin(origin) != expected and not allowed_origin(origin):
+                raise RequestError(HTTPStatus.FORBIDDEN, "请求来源无效")
+        elif referer is not None and normalized_origin(referer, referer=True) != expected:
+            raise RequestError(HTTPStatus.FORBIDDEN, "请求来源无效")
+
+    def _read_body(self, max_bytes: int) -> bytes:
         raw_len = self.headers.get("Content-Length", "0").strip()
-        try:
-            content_len = int(raw_len)
-        except ValueError:
-            content_len = 0
-        if content_len <= 0:
-            return b""
-        return self.rfile.read(content_len)
+        if not re.fullmatch(r"[0-9]+", raw_len):
+            raise RequestError(HTTPStatus.BAD_REQUEST, "请求长度无效")
+        if len(raw_len) > 20 or int(raw_len) > max_bytes:
+            raise RequestError(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, "请求体过大")
+        content_len = int(raw_len)
+        body = self.rfile.read(content_len)
+        if len(body) != content_len:
+            raise RequestError(HTTPStatus.BAD_REQUEST, "请求体不完整")
+        return body
 
-    def _read_json(self) -> dict[str, Any]:
-        body = self._read_body()
-        if not body:
-            return {}
-        try:
-            return json.loads(body.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError):
-            raise ValueError("无效的 JSON 请求体")
+    def _read_json(self, max_bytes: int = MAX_JSON_BYTES) -> dict[str, Any]:
+        if split_content_type(self.headers.get("Content-Type")) != "application/json":
+            raise RequestError(HTTPStatus.UNSUPPORTED_MEDIA_TYPE, "需要 application/json 请求体")
+        return parse_json_object(self._read_body(max_bytes))
 
-    def _send_json(self, status: HTTPStatus, payload: dict[str, Any]) -> None:
+    def _send_json(
+        self, status: HTTPStatus, payload: dict[str, Any], *, session: str | None = None,
+        csrf: str | None = None, admin_token: str | None = None, logout: bool = False,
+    ) -> None:
+        if session:
+            csrf = secrets.token_urlsafe(32)
+        if csrf:
+            payload["csrfToken"] = csrf
         data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         try:
             self.send_response(status)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(data)))
-            self._add_cors_headers()
+            self.send_header("Cache-Control", "no-store")
+            if session or logout:
+                self._set_cookie(SESSION_COOKIE_NAME, session)
+            if csrf or logout:
+                self._set_cookie(CSRF_COOKIE_NAME, csrf)
+            if admin_token or logout:
+                self._set_cookie(ADMIN_COOKIE_NAME, admin_token)
             self.end_headers()
             self.wfile.write(data)
         except (BrokenPipeError, ConnectionError, OSError):
@@ -1261,23 +1568,37 @@ class WebNavHandler(BaseHTTPRequestHandler):
         self._send_json(status, {"ok": False, "error": message})
 
     def _absolute_url(self, path: str) -> str:
-        proto = (self.headers.get("X-Forwarded-Proto") or "").split(",")[0].strip()
-        if not proto:
-            proto = "http"
-        host = (
-            (self.headers.get("X-Forwarded-Host") or "").split(",")[0].strip()
-            or self.headers.get("Host")
-            or f"127.0.0.1:{DEFAULT_PORT}"
-        )
-        return f"{proto}://{host}{path}"
+        proto = "https" if self._is_secure() else "http"
+        host = self.headers.get("Host", "")
+        if trusted_proxy(self.client_address[0]):
+            forwarded = self.headers.get("X-Forwarded-Host", "").split(",")[-1].strip()
+            if forwarded and normalized_origin(f"{proto}://{forwarded}"):
+                host = forwarded
+        origin = normalized_origin(f"{proto}://{host}")
+        if not origin:
+            raise RequestError(HTTPStatus.BAD_REQUEST, "Host 无效")
+        return origin + path
+
+    def _is_secure(self) -> bool:
+        if os.environ.get("WEBNAV_SECURE_COOKIES") == "1" or isinstance(self.connection, ssl.SSLSocket):
+            return True
+        proto = self.headers.get("X-Forwarded-Proto", "").split(",")[-1].strip().lower()
+        return trusted_proxy(self.client_address[0]) and proto == "https"
 
     def _get_client_ip(self) -> str:
-        forwarded = self.headers.get("X-Forwarded-For", "")
-        if forwarded:
-            return forwarded.split(",")[0].strip()
-        return self.client_address[0] if self.client_address else ""
+        peer = self.client_address[0]
+        for forwarded in reversed(self.headers.get("X-Forwarded-For", "").split(",")):
+            if not trusted_proxy(peer):
+                break
+            try:
+                if "%" in forwarded:
+                    break
+                peer = str(ipaddress.ip_address(forwarded.strip()))
+            except ValueError:
+                break
+        return peer
 
-    def _get_session_token(self) -> str | None:
+    def _cookie(self, name: str) -> str | None:
         cookie_header = self.headers.get("Cookie", "")
         if not cookie_header:
             return None
@@ -1286,11 +1607,11 @@ class WebNavHandler(BaseHTTPRequestHandler):
             cookies.load(cookie_header)
         except Exception:
             return None
-        morsel = cookies.get(SESSION_COOKIE_NAME)
+        morsel = cookies.get(name)
         return morsel.value if morsel else None
 
     def _get_current_user(self) -> dict[str, Any] | None:
-        token = self._get_session_token()
+        token = self._cookie(SESSION_COOKIE_NAME)
         if not token:
             return None
         return self.db.get_session_user(token)
@@ -1300,7 +1621,15 @@ class WebNavHandler(BaseHTTPRequestHandler):
         if not user:
             self._send_error_json(HTTPStatus.UNAUTHORIZED, "请先登录")
             return None
+        if self.command in ("POST", "PUT", "DELETE"):
+            self._require_csrf()
         return user
+
+    def _require_csrf(self) -> None:
+        csrf = self._cookie(CSRF_COOKIE_NAME) or ""
+        header = self.headers.get("X-CSRF-Token", "")
+        if not CSRF_TOKEN.fullmatch(csrf) or not header.isascii() or not hmac.compare_digest(csrf, header):
+            raise RequestError(HTTPStatus.FORBIDDEN, "CSRF 校验失败")
 
     def _require_admin(self) -> dict[str, Any] | None:
         user = self._require_auth()
@@ -1312,24 +1641,23 @@ class WebNavHandler(BaseHTTPRequestHandler):
         return user
 
     def _require_admin_token(self, parsed: urllib.parse.ParseResult) -> bool:
-        qs = urllib.parse.parse_qs(parsed.query or "")
-        token = (qs.get("token") or [None])[0]
-        if not self.db.verify_admin_token(token):
+        qs = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
+        token = self.headers.get("X-Admin-Token") or self._cookie(ADMIN_COOKIE_NAME)
+        if "token" in qs or not self.db.verify_admin_token(token):
             self._send_error_json(HTTPStatus.FORBIDDEN, "无效的管理员令牌")
             return False
         return True
 
-    def _set_session_cookie(self, token: str) -> None:
-        self.send_header(
-            "Set-Cookie",
-            f"{SESSION_COOKIE_NAME}={token}; Path=/; Max-Age={SESSION_COOKIE_MAX_AGE}; HttpOnly; SameSite=Lax",
-        )
-
-    def _clear_session_cookie(self) -> None:
-        self.send_header(
-            "Set-Cookie",
-            f"{SESSION_COOKIE_NAME}=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax",
-        )
+    def _set_cookie(self, name: str, token: str | None) -> None:
+        admin = name == ADMIN_COOKIE_NAME
+        lifetime = ADMIN_COOKIE_MAX_AGE if admin else SESSION_COOKIE_MAX_AGE
+        cookie = f"{name}={token or ''}; Path=/; Max-Age={lifetime if token else 0}"
+        if name != CSRF_COOKIE_NAME:
+            cookie += "; HttpOnly"
+        cookie += "; SameSite=Strict" if admin else "; SameSite=Lax"
+        if self._is_secure():
+            cookie += "; Secure"
+        self.send_header("Set-Cookie", cookie)
 
     # ---- setup endpoints -------------------------------------------------
 
@@ -1351,81 +1679,26 @@ class WebNavHandler(BaseHTTPRequestHandler):
             return
         try:
             payload = self._read_json()
-            username = (payload.get("username") or "").strip()
-            password = payload.get("password") or ""
-            if not username:
-                raise ValueError("用户名不能为空")
-            if not password:
-                raise ValueError("密码不能为空")
-
-            # Concurrent safety: lock and re-check
-            with self.db.lock:
-                if (
-                    self.db.conn.execute(
-                        "SELECT COUNT(*) AS cnt FROM users"
-                    ).fetchone()["cnt"]
-                    > 0
-                ):
-                    self._send_error_json(
-                        HTTPStatus.FORBIDDEN, "系统已初始化，无法重复设置"
-                    )
-                    return
-
-                # Create admin inside the lock
-                user_id = uuid4().hex
-                ts = now_ts()
-                pw_hash = make_password_hash(password)
-                self.db.conn.execute(
-                    "INSERT INTO users (id, username, original_username, password_hash, role, created_at, updated_at) "
-                    "VALUES (?, ?, ?, ?, 'admin', ?, ?)",
-                    (user_id, username, username, pw_hash, ts, ts),
+            with self.db._transaction():
+                if self.db.count_users():
+                    raise RequestError(HTTPStatus.FORBIDDEN, "系统已初始化，无法重复设置")
+                admin_user = self.db.create_user(payload.get("username"), payload.get("password"), role="admin")
+                username = admin_user["username"]
+                user_id = admin_user["id"]
+                admin_token = self.db.generate_admin_token()
+                self.db._finish_storage_migration(user_id)
+                self.db.seed_default_icons()
+                self.db.seed_user_default_data(user_id)
+                self.db.add_admin_log(
+                    admin_id=user_id, admin_username=username, action="init_admin",
+                    target_id=user_id, target_username=username,
+                    detail=json.dumps({"method": "web_setup"}), ip=ip,
                 )
-                self.db.conn.commit()
-
-            admin_user = {
-                "id": user_id,
-                "username": username,
-                "original_username": username,
-                "role": "admin",
-                "created_at": ts,
-                "updated_at": ts,
-            }
-            admin_token = self.db.generate_admin_token()
-
-            # Seed default data for this new admin
-            self.db._finish_storage_migration(user_id)
-            print("Seeding default icons...")
-            self.db.seed_default_icons()
-            self.db.seed_user_default_data(user_id)
-
-            # Log
-            self.db.add_admin_log(
-                admin_id=user_id,
-                admin_username=username,
-                action="init_admin",
-                target_id=user_id,
-                target_username=username,
-                detail=json.dumps({"method": "web_setup"}),
-                ip=ip,
+                session_token = self.db.create_session(user_id)
+            self._send_json(
+                HTTPStatus.OK, {"ok": True, "token": admin_token, "user": admin_user},
+                session=session_token,
             )
-
-            # Auto-login
-            session_token = self.db.create_session(user_id)
-            safe_user = {k: v for k, v in admin_user.items() if k != "password_hash"}
-            data = json.dumps(
-                {"ok": True, "token": admin_token, "user": safe_user},
-                ensure_ascii=False,
-            ).encode("utf-8")
-            try:
-                self.send_response(HTTPStatus.OK)
-                self.send_header("Content-Type", "application/json; charset=utf-8")
-                self.send_header("Content-Length", str(len(data)))
-                self._set_session_cookie(session_token)
-                self._add_cors_headers()
-                self.end_headers()
-                self.wfile.write(data)
-            except (BrokenPipeError, ConnectionError, OSError):
-                pass
             self.rate_limiter.clear(ip)
             print(f"\n{'=' * 50}")
             print("  WebNav 管理员账户已通过 Web 界面创建")
@@ -1435,76 +1708,52 @@ class WebNavHandler(BaseHTTPRequestHandler):
         except ValueError as error:
             self.rate_limiter.record_failure(ip)
             self._send_error_json(HTTPStatus.BAD_REQUEST, str(error))
-        except Exception as error:
-            self.rate_limiter.record_failure(ip)
-            self._send_error_json(
-                HTTPStatus.INTERNAL_SERVER_ERROR, f"初始化失败: {error}"
-            )
 
     # ---- auth endpoints --------------------------------------------------
 
     def _handle_auth_login(self) -> None:
         ip = self._get_client_ip()
-        if self.rate_limiter.is_blocked(ip):
+        payload = self._read_json()
+        username = payload.get("username")
+        password = payload.get("password")
+        if not isinstance(username, str) or not isinstance(password, str) or not username.strip() or not password:
+            raise RequestError(HTTPStatus.BAD_REQUEST, "用户名和密码不能为空")
+        username = username.strip()
+        account = "user:" + hashlib.sha256(username.encode()).hexdigest()
+        if self.rate_limiter.is_blocked(ip, account):
             self._send_error_json(
                 HTTPStatus.TOO_MANY_REQUESTS, "登录尝试过于频繁，请 10 分钟后再试"
             )
             return
-        try:
-            payload = self._read_json()
-            username = (payload.get("username") or "").strip()
-            password = payload.get("password") or ""
-            if not username or not password:
-                raise ValueError("用户名和密码不能为空")
-
-            user = self.db.get_user_by_username(username)
-            if not user or not check_password_hash(user["password_hash"], password):
-                self.rate_limiter.record_failure(ip)
-                self._send_error_json(HTTPStatus.UNAUTHORIZED, "用户名或密码错误")
-                return
-
-            self.rate_limiter.clear(ip)
+        user = self.db.get_user_by_username(username)
+        stored = user["password_hash"] if user else DUMMY_PASSWORD_HASH
+        if not check_password_hash(stored, password) or not user:
+            self.rate_limiter.record_failure(ip, account)
+            self._send_error_json(HTTPStatus.UNAUTHORIZED, "用户名或密码错误")
+            return
+        with self.db._transaction():
+            current = self.db.get_user_by_id(user["id"])
+            if not current or current.pop("password_hash") != stored:
+                raise RequestError(HTTPStatus.UNAUTHORIZED, "用户名或密码错误")
             session_token = self.db.create_session(user["id"])
-            safe_user = {k: v for k, v in user.items() if k != "password_hash"}
-            data = json.dumps(
-                {"ok": True, "user": safe_user}, ensure_ascii=False
-            ).encode("utf-8")
-            try:
-                self.send_response(HTTPStatus.OK)
-                self.send_header("Content-Type", "application/json; charset=utf-8")
-                self.send_header("Content-Length", str(len(data)))
-                self._set_session_cookie(session_token)
-                self._add_cors_headers()
-                self.end_headers()
-                self.wfile.write(data)
-            except (BrokenPipeError, ConnectionError, OSError):
-                pass
-        except ValueError as error:
-            self._send_error_json(HTTPStatus.BAD_REQUEST, str(error))
+        self.rate_limiter.clear(ip, account)
+        self._send_json(HTTPStatus.OK, {"ok": True, "user": current}, session=session_token)
 
     def _handle_auth_logout(self) -> None:
-        token = self._get_session_token()
-        if token:
+        self._require_csrf()
+        if token := self._cookie(SESSION_COOKIE_NAME):
             self.db.delete_session(token)
-        data = json.dumps({"ok": True}, ensure_ascii=False).encode("utf-8")
-        try:
-            self.send_response(HTTPStatus.OK)
-            self.send_header("Content-Type", "application/json; charset=utf-8")
-            self.send_header("Content-Length", str(len(data)))
-            self._clear_session_cookie()
-            self._add_cors_headers()
-            self.end_headers()
-            self.wfile.write(data)
-        except (BrokenPipeError, ConnectionError, OSError):
-            pass
+        self._send_json(HTTPStatus.OK, {"ok": True}, logout=True)
 
     def _handle_auth_me(self) -> None:
         user = self._get_current_user()
         if not user:
             self._send_error_json(HTTPStatus.UNAUTHORIZED, "未登录")
             return
-        safe_user = {k: v for k, v in user.items() if k != "password_hash"}
-        self._send_json(HTTPStatus.OK, {"ok": True, "user": safe_user})
+        csrf = self._cookie(CSRF_COOKIE_NAME) or ""
+        if not CSRF_TOKEN.fullmatch(csrf):
+            csrf = secrets.token_urlsafe(32)
+        self._send_json(HTTPStatus.OK, {"ok": True, "user": user}, csrf=csrf)
 
     def _handle_auth_profile(self) -> None:
         user = self._require_auth()
@@ -1512,30 +1761,34 @@ class WebNavHandler(BaseHTTPRequestHandler):
             return
         try:
             payload = self._read_json()
-            new_username = (payload.get("username") or "").strip()
-            new_password = payload.get("password") or ""
-            invalidate_others = payload.get("invalidateOtherSessions", False)
-
-            if new_username and new_username != user["username"]:
-                existing = self.db.get_user_by_username(new_username)
-                if existing and existing["id"] != user["id"]:
-                    raise ValueError("用户名已被占用")
-                self.db.update_user_profile(user["id"], username=new_username)
-
-            if new_password:
-                self.db.update_user_profile(user["id"], password=new_password)
-                if invalidate_others:
-                    session_token = self._get_session_token()
-                    if session_token:
-                        self.db.delete_other_sessions(user["id"], session_token)
-
-            updated = self.db.get_user_by_id(user["id"])
-            safe = (
-                {k: v for k, v in updated.items() if k != "password_hash"}
-                if updated
-                else user
-            )
-            self._send_json(HTTPStatus.OK, {"ok": True, "user": safe})
+            username = payload.get("username")
+            if isinstance(username, str) and not username.strip():
+                username = None
+            password = payload.get("password", "")
+            if not isinstance(password, str):
+                raise ValueError("密码无效")
+            invalidate = payload.get("invalidateOtherSessions", True)
+            if not isinstance(invalidate, bool):
+                raise ValueError("invalidateOtherSessions 必须为布尔值")
+            session = None
+            with self.db._transaction():
+                if password:
+                    old_password = payload.get("currentPassword")
+                    stored = self.db.get_user_by_id(user["id"])["password_hash"]
+                    if not isinstance(old_password, str) or not check_password_hash(stored, old_password):
+                        raise ValueError("当前密码错误")
+                self.db.update_user_profile(user["id"], username, password or None)
+                if password:
+                    if invalidate:
+                        self.db.delete_user_sessions(user["id"])
+                    else:
+                        self.db.delete_session(self._cookie(SESSION_COOKIE_NAME))
+                    session = self.db.create_session(user["id"])
+                updated = self.db.get_user_by_id(user["id"])
+                updated.pop("password_hash")
+            self._send_json(HTTPStatus.OK, {"ok": True, "user": updated}, session=session)
+        except sqlite3.IntegrityError:
+            self._send_error_json(HTTPStatus.BAD_REQUEST, "用户名已被占用")
         except ValueError as error:
             self._send_error_json(HTTPStatus.BAD_REQUEST, str(error))
 
@@ -1545,120 +1798,59 @@ class WebNavHandler(BaseHTTPRequestHandler):
         user = self._require_auth()
         if not user:
             return
-        try:
-            all_data = self.db.get_storage(user["id"], "local", None)
-            buf = io.BytesIO()
-            with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
-                zf.writestr(
-                    "data.json", json.dumps(all_data, ensure_ascii=False, indent=2)
-                )
-                # Include referenced assets
-                asset_pattern = re.compile(r"/assets/([0-9a-f]{32})", re.IGNORECASE)
-                referenced_ids: set[str] = set()
-                for v in all_data.values():
-                    text = (
-                        json.dumps(v, ensure_ascii=False)
-                        if not isinstance(v, str)
-                        else v
-                    )
-                    for m in asset_pattern.finditer(text):
-                        referenced_ids.add(m.group(1))
-                for aid in referenced_ids:
-                    row = self.db.get_asset(aid)
-                    if row:
-                        zf.writestr(f"assets/{aid}.{row['ext']}", row["content"])
-            export_bytes = buf.getvalue()
-            try:
-                self.send_response(HTTPStatus.OK)
-                self.send_header("Content-Type", "application/zip")
-                self.send_header("Content-Length", str(len(export_bytes)))
-                self.send_header(
-                    "Content-Disposition", "attachment; filename=webnav-export.zip"
-                )
-                self._add_cors_headers()
-                self.end_headers()
-                self.wfile.write(export_bytes)
-            except (BrokenPipeError, ConnectionError, OSError):
-                pass
-        except Exception as error:
-            self._send_error_json(
-                HTTPStatus.INTERNAL_SERVER_ERROR, f"导出失败: {error}"
-            )
+        all_data = self.db.get_storage(user["id"], "local", None)
+        text = json.dumps(all_data, ensure_ascii=False, indent=2)
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as archive:
+            archive.writestr("data.json", text)
+            referenced_ids = {match[1].lower() for match in ASSET_REFERENCE.finditer(text)}
+            for asset_id in referenced_ids:
+                row = self.db.get_asset(asset_id)
+                if row and (mime := bitmap_mime(row["content"])):
+                    archive.writestr(f"assets/{asset_id}.{EXT_BY_MIME[mime]}", row["content"])
+        export_bytes = buf.getvalue()
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", "application/zip")
+        self.send_header("Content-Length", str(len(export_bytes)))
+        self.send_header("Content-Disposition", "attachment; filename=webnav-export.zip")
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(export_bytes)
 
-    def _handle_import(self) -> None:
+    def _handle_import(self, parsed: urllib.parse.ParseResult) -> None:
         user = self._require_auth()
         if not user:
             return
+        params = urllib.parse.parse_qsl(parsed.query, keep_blank_values=True)
+        query = dict(params)
+        if len(query) != len(params):
+            raise RequestError(HTTPStatus.BAD_REQUEST, "导入参数重复")
+        if not self._check_storage_account(query, user["id"]):
+            return
+        mode = query.get("mode", "merge")
+        if mode not in ("merge", "overwrite"):
+            raise RequestError(HTTPStatus.BAD_REQUEST, "导入模式无效")
+        body = self._read_body(MAX_IMPORT_BYTES)
+        is_json = split_content_type(self.headers.get("Content-Type")) == "application/json"
         try:
-            # Create backup before import overwrites data
-            try:
-                self.db.create_storage_backup(user["id"])
-            except Exception as e:
-                print(f"Pre-import backup failed for user {user['id']}: {e}")
-
-            body = self._read_body()
-            if not body:
-                raise ValueError("请求体为空")
-
-            content_type = self.headers.get("Content-Type", "")
-            is_json = "application/json" in content_type
-
             if is_json:
-                # ---- JSON format import (legacy or manually extracted data.json) ----
-                raw = json.loads(body.decode("utf-8"))
-                if not isinstance(raw, dict):
-                    raise ValueError("JSON 数据必须是对象")
-                storage_items = self._normalize_import_json(raw)
-                self.db.set_storage(user["id"], "local", storage_items)
-                self._send_json(
-                    HTTPStatus.OK,
-                    {
-                        "ok": True,
-                        "stats": {"iconsImported": 0, "format": "json"},
-                    },
-                )
+                items = self._normalize_import_json(parse_json_object(body), mode, legacy=True)
+                imported, version = self.db.import_storage(user["id"], items, (), mode)
             else:
-                # ---- ZIP format import (default) ----
-                buf = io.BytesIO(body)
-                icons_imported = 0
-                with zipfile.ZipFile(buf, "r") as zf:
-                    # Import assets first — preserve original asset IDs
-                    for name in zf.namelist():
-                        if name.startswith("assets/") and not name.endswith("/"):
-                            content = zf.read(name)
-                            basename = name.rsplit("/", 1)[-1]
-                            asset_id_match = re.fullmatch(
-                                r"([0-9a-f]{32})\.([a-z0-9]{1,8})", basename
-                            )
-                            if asset_id_match:
-                                asset_id = asset_id_match.group(1)
-                                ext = asset_id_match.group(2)
-                                mime_guess, _ = mimetypes.guess_type(f"file.{ext}")
-                                mime = mime_guess or "application/octet-stream"
-                                if self.db.import_asset(asset_id, content, mime, ext):
-                                    icons_imported += 1
-                    # Import data
-                    if "data.json" in zf.namelist():
-                        raw = json.loads(zf.read("data.json").decode("utf-8"))
-                        if isinstance(raw, dict):
-                            self.db.set_storage(user["id"], "local", raw)
-                self._send_json(
-                    HTTPStatus.OK,
-                    {
-                        "ok": True,
-                        "stats": {"iconsImported": icons_imported},
-                    },
-                )
-        except (zipfile.BadZipFile, json.JSONDecodeError) as error:
-            self._send_error_json(HTTPStatus.BAD_REQUEST, f"无效的导入文件: {error}")
+                with zipfile.ZipFile(io.BytesIO(body)) as archive:
+                    raw, assets = read_archive(archive)
+                    items = self._normalize_import_json(raw, mode)
+                    imported, version = self.db.import_storage(user["id"], items, assets, mode)
+        except (zipfile.BadZipFile, zlib.error, EOFError, NotImplementedError):
+            raise RequestError(HTTPStatus.BAD_REQUEST, "无效的 ZIP 文件") from None
         except ValueError as error:
-            self._send_error_json(HTTPStatus.BAD_REQUEST, str(error))
-        except Exception as error:
-            self._send_error_json(
-                HTTPStatus.INTERNAL_SERVER_ERROR, f"导入失败: {error}"
-            )
+            raise RequestError(HTTPStatus.BAD_REQUEST, str(error)) from None
+        self._send_json(HTTPStatus.OK, {
+            "ok": True, "version": version,
+            "stats": {"iconsImported": imported, "format": "json" if is_json else "zip"},
+        })
 
-    def _normalize_import_json(self, raw: dict) -> dict:
+    def _normalize_import_json(self, raw: dict, mode: str, *, legacy: bool = False) -> dict:
         """Normalize imported JSON to storage-dump format.
 
         Accepts two shapes:
@@ -1667,31 +1859,37 @@ class WebNavHandler(BaseHTTPRequestHandler):
 
         Returns a dict suitable for ``set_storage``.
         """
-        data_key = "MyLocalNewTabData"
-        settings_key = "MyLocalNewTabSettings"
+        if (legacy or mode == "merge") and DATA_KEY not in raw and "categories" in raw:
+            settings = {key: raw[key] for key in ("background", "uiOpacity") if key in raw}
+            raw = {DATA_KEY: raw}
+            if settings:
+                raw[SETTINGS_KEY] = settings
+        if not isinstance(raw.get(SETTINGS_KEY, {}), dict):
+            raise ValueError("设置格式无效")
+        if mode == "overwrite" and DATA_KEY not in raw:
+            raise ValueError("覆盖导入缺少书签数据")
+        if DATA_KEY in raw:
+            self._validate_tab_data(raw[DATA_KEY])
+        return raw
 
-        # Already in storage-dump format
-        if data_key in raw and isinstance(raw[data_key], (dict, list)):
-            return raw
+    def _validate_tab_data(self, data: dict) -> None:
+        if not isinstance(data, dict) or not isinstance(data.get("categories"), list):
+            raise ValueError("分类数据无效")
+        for category in data["categories"]:
+            if not isinstance(category, dict) or not isinstance(category.get("name", ""), str):
+                raise ValueError("分类数据无效")
+            self._validate_bookmarks(category.get("bookmarks"))
 
-        # Legacy direct format — wrap into storage-dump structure
-        if "categories" in raw and isinstance(raw.get("categories"), list):
-            storage: dict = {data_key: raw}
-            # Extract settings-level fields if present
-            bg = raw.get("background")
-            ui_opacity = raw.get("uiOpacity")
-            if bg or ui_opacity is not None:
-                settings = {}
-                if bg:
-                    settings["background"] = bg
-                if ui_opacity is not None:
-                    settings["uiOpacity"] = ui_opacity
-                storage[settings_key] = settings
-            return storage
-
-        raise ValueError(
-            "无法识别的 JSON 数据格式：缺少 categories 或 MyLocalNewTabData 字段"
-        )
+    def _validate_bookmarks(self, nodes: list) -> None:
+        if not isinstance(nodes, list):
+            raise ValueError("书签格式无效")
+        for node in nodes:
+            if not isinstance(node, dict) or not isinstance(node.get("title", ""), str):
+                raise ValueError("书签格式无效")
+            if node.get("type") == "folder":
+                self._validate_bookmarks(node.get("children"))
+            elif not bookmark_url_key(node):
+                raise ValueError("书签地址无效")
 
     # ---- storage endpoints (require auth) --------------------------------
 
@@ -1701,6 +1899,8 @@ class WebNavHandler(BaseHTTPRequestHandler):
             return
         try:
             payload = self._read_json()
+            if not self._check_storage_account(payload, user["id"]):
+                return
             area = normalize_area(payload.get("area"))
             keys_raw = payload.get("keys")
             if keys_raw is None:
@@ -1711,46 +1911,46 @@ class WebNavHandler(BaseHTTPRequestHandler):
                 keys = [keys_raw]
             else:
                 keys = []
-            items = self.db.get_storage(user["id"], area, keys)
-            # Auto-restore if data looks like unexpected reset to defaults
-            if area == "local" and (
-                keys is None or "MyLocalNewTabData" in (keys or [])
-            ):
-                restored = self.db.auto_restore_if_data_lost(user["id"], items)
-                if restored is not None:
-                    items = restored
-            self._send_json(HTTPStatus.OK, {"ok": True, "items": items})
+            if keys is not None and len(keys) > 10000:
+                raise ValueError("查询键过多")
+            items, version = self.db.get_versioned_storage(user["id"], area, keys)
+            self._send_json(HTTPStatus.OK, {"ok": True, "items": items, "version": version})
         except ValueError as error:
             self._send_error_json(HTTPStatus.BAD_REQUEST, str(error))
-        except Exception as error:
-            self._send_error_json(
-                HTTPStatus.INTERNAL_SERVER_ERROR, f"读取存储失败: {error}"
-            )
+
+    def _check_storage_account(self, payload: dict, user_id: str) -> bool:
+        if "expectedUserId" not in payload:
+            return True
+        if not isinstance(payload["expectedUserId"], str):
+            raise ValueError("expectedUserId 必须是字符串")
+        if payload["expectedUserId"] == user_id:
+            return True
+        self._send_json(HTTPStatus.CONFLICT, {
+            "ok": False, "code": "ACCOUNT_MISMATCH", "error": "当前登录账户已切换，请刷新页面",
+        })
+        return False
 
     def _handle_storage_set(self) -> None:
         user = self._require_auth()
         if not user:
             return
         try:
-            payload = self._read_json()
+            payload = self._read_json(MAX_STORAGE_BYTES)
+            if not self._check_storage_account(payload, user["id"]):
+                return
             area = normalize_area(payload.get("area"))
-            items = payload.get("items") or {}
+            items = payload.get("items")
             if not isinstance(items, dict):
                 raise ValueError("items 必须是对象")
-            # Create backup before modifying bookmark data
-            if area == "local" and "MyLocalNewTabData" in items:
-                try:
-                    self.db.create_storage_backup(user["id"])
-                except Exception as e:
-                    print(f"Pre-write backup failed for user {user['id']}: {e}")
-            self.db.set_storage(user["id"], area, items)
-            self._send_json(HTTPStatus.OK, {"ok": True})
+            if DATA_KEY in items:
+                self._validate_tab_data(items[DATA_KEY])
+            expected = payload.get("expectedVersion")
+            if "expectedVersion" in payload and type(expected) is not int:
+                raise ValueError("expectedVersion 必须是整数")
+            version = self.db.set_storage(user["id"], area, items, expected)
+            self._send_json(HTTPStatus.OK, {"ok": True, "version": version})
         except ValueError as error:
             self._send_error_json(HTTPStatus.BAD_REQUEST, str(error))
-        except Exception as error:
-            self._send_error_json(
-                HTTPStatus.INTERNAL_SERVER_ERROR, f"写入存储失败: {error}"
-            )
 
     def _handle_storage_remove(self) -> None:
         user = self._require_auth()
@@ -1758,30 +1958,23 @@ class WebNavHandler(BaseHTTPRequestHandler):
             return
         try:
             payload = self._read_json()
+            if not self._check_storage_account(payload, user["id"]):
+                return
             area = normalize_area(payload.get("area"))
             keys = payload.get("keys") or []
             if not isinstance(keys, list):
                 raise ValueError("keys 必须是数组")
-            self.db.remove_storage(user["id"], area, [str(k) for k in keys])
-            self._send_json(HTTPStatus.OK, {"ok": True})
+            version = self.db.remove_storage(user["id"], area, [str(key) for key in keys])
+            self._send_json(HTTPStatus.OK, {"ok": True, "version": version})
         except ValueError as error:
             self._send_error_json(HTTPStatus.BAD_REQUEST, str(error))
-        except Exception as error:
-            self._send_error_json(
-                HTTPStatus.INTERNAL_SERVER_ERROR, f"删除存储失败: {error}"
-            )
 
     def _handle_storage_list_backups(self) -> None:
         user = self._require_auth()
         if not user:
             return
-        try:
-            backups = self.db.list_storage_backups(user["id"])
-            self._send_json(HTTPStatus.OK, {"ok": True, "backups": backups})
-        except Exception as error:
-            self._send_error_json(
-                HTTPStatus.INTERNAL_SERVER_ERROR, f"获取备份列表失败: {error}"
-            )
+        backups = self.db.list_storage_backups(user["id"])
+        self._send_json(HTTPStatus.OK, {"ok": True, "backups": backups})
 
     def _handle_storage_restore(self) -> None:
         user = self._require_auth()
@@ -1790,168 +1983,78 @@ class WebNavHandler(BaseHTTPRequestHandler):
         try:
             payload = self._read_json()
             backup_id = payload.get("backupId")
-            if not backup_id:
-                raise ValueError("backupId 不能为空")
-            backup_id = int(backup_id)
-            ok = self.db.restore_storage_backup(user["id"], backup_id)
-            if not ok:
+            if isinstance(backup_id, str) and re.fullmatch(r"[0-9]{1,19}", backup_id):
+                backup_id = int(backup_id)
+            if type(backup_id) is not int or not 0 < backup_id < 2**63:
+                raise ValueError("backupId 无效")
+            version = self.db.restore_storage_backup(user["id"], backup_id)
+            if version is None:
                 self._send_error_json(HTTPStatus.NOT_FOUND, "备份记录不存在")
                 return
-            self._send_json(HTTPStatus.OK, {"ok": True})
+            self._send_json(HTTPStatus.OK, {"ok": True, "version": version})
         except ValueError as error:
             self._send_error_json(HTTPStatus.BAD_REQUEST, str(error))
-        except Exception as error:
-            self._send_error_json(
-                HTTPStatus.INTERNAL_SERVER_ERROR, f"恢复备份失败: {error}"
-            )
 
     def _handle_assets_create(self, parsed: urllib.parse.ParseResult) -> None:
-        body = self._read_body()
-        if not body:
-            self._send_error_json(HTTPStatus.BAD_REQUEST, "请求体为空")
+        if not self._require_auth():
             return
-
+        body = self._read_body(DEFAULT_REMOTE_ASSET_MAX_BYTES)
         qs = urllib.parse.parse_qs(parsed.query or "")
-        filename = (qs.get("filename") or [None])[0]
         source_url = (qs.get("source_url") or [""])[0]
-        mime = split_content_type(self.headers.get("Content-Type"))
-        ext = resolve_asset_ext(mime, filename=filename, source_url=source_url)
-        if mime == "application/octet-stream":
-            mime = mimetypes.types_map.get(f".{ext}", mime) or mime
+        if not source_url.startswith(("http://", "https://")):
+            source_url = ""
+        self._save_bitmap(body, source_url)
 
+    def _save_bitmap(self, body: bytes, source_url: str, final_url: str | None = None) -> None:
         try:
-            record = self.db.store_asset(body, mime, ext, source_url=source_url)
-            asset_path = f"/assets/{record['id']}.{record['ext']}"
-            asset_url = self._absolute_url(asset_path)
-            self._send_json(
-                HTTPStatus.OK,
-                {
-                    "ok": True,
-                    "id": record["id"],
-                    "ext": record["ext"],
-                    "mime": record["mime"],
-                    "path": asset_path,
-                    "url": asset_url,
-                },
-            )
-        except Exception as error:
-            self._send_error_json(
-                HTTPStatus.INTERNAL_SERVER_ERROR, f"保存资源失败: {error}"
-            )
+            record = self.db.store_asset(body, source_url=source_url)
+        except ValueError as error:
+            raise RequestError(HTTPStatus.BAD_REQUEST, str(error)) from None
+        path = f"/assets/{record['id']}.{record['ext']}"
+        payload = {
+            "ok": True, "id": record["id"], "ext": record["ext"], "mime": record["mime"],
+            "path": path, "url": self._absolute_url(path),
+        }
+        if final_url:
+            payload.update(sourceUrl=source_url, finalUrl=final_url)
+        self._send_json(HTTPStatus.OK, payload)
+
+    def _fetch_parameters(self, maximum: int) -> tuple[str, int]:
+        payload = self._read_json()
+        source_url = payload.get("url")
+        if not isinstance(source_url, str) or not source_url.strip():
+            raise RequestError(HTTPStatus.BAD_REQUEST, "url 不能为空")
+        return source_url.strip(), remote_limit(payload.get("maxBytes"), maximum)
 
     def _handle_assets_fetch(self) -> None:
-        try:
-            payload = self._read_json()
-            source_url = (payload.get("url") or "").strip()
-            if not source_url:
-                raise ValueError("url 不能为空")
-            max_bytes = int(payload.get("maxBytes") or DEFAULT_REMOTE_ASSET_MAX_BYTES)
-            if max_bytes <= 0:
-                max_bytes = DEFAULT_REMOTE_ASSET_MAX_BYTES
-
-            body, mime, final_url = fetch_remote_binary(source_url, max_bytes=max_bytes)
-            ext = resolve_asset_ext(mime, filename=None, source_url=final_url)
-            image_exts = {"jpg", "jpeg", "png", "webp", "avif", "gif", "svg", "ico"}
-            if not mime.startswith("image/") and ext not in image_exts:
-                raise ValueError("远程资源不是图片文件")
-            record = self.db.store_asset(body, mime, ext, source_url=source_url)
-            asset_path = f"/assets/{record['id']}.{record['ext']}"
-            asset_url = self._absolute_url(asset_path)
-            self._send_json(
-                HTTPStatus.OK,
-                {
-                    "ok": True,
-                    "id": record["id"],
-                    "ext": record["ext"],
-                    "mime": record["mime"],
-                    "path": asset_path,
-                    "url": asset_url,
-                    "sourceUrl": source_url,
-                    "finalUrl": final_url,
-                },
-            )
-        except ValueError as error:
-            self._send_error_json(HTTPStatus.BAD_REQUEST, str(error))
-        except urllib.error.HTTPError as error:
-            self._send_error_json(
-                HTTPStatus.BAD_GATEWAY, f"远程请求失败: HTTP {error.code}"
-            )
-        except urllib.error.URLError as error:
-            self._send_error_json(
-                HTTPStatus.BAD_GATEWAY, f"远程请求失败: {error.reason}"
-            )
-        except Exception as error:
-            self._send_error_json(
-                HTTPStatus.INTERNAL_SERVER_ERROR, f"拉取远程资源失败: {error}"
-            )
+        if not self._require_auth():
+            return
+        source_url, limit = self._fetch_parameters(DEFAULT_REMOTE_ASSET_MAX_BYTES)
+        body, _, final_url = fetch_remote_binary(source_url, max_bytes=limit)
+        self._save_bitmap(body, source_url, final_url)
 
     def _handle_text_fetch(self) -> None:
-        try:
-            payload = self._read_json()
-            source_url = (payload.get("url") or "").strip()
-            if not source_url:
-                raise ValueError("url 不能为空")
-            max_bytes = int(payload.get("maxBytes") or DEFAULT_REMOTE_TEXT_MAX_BYTES)
-            if max_bytes <= 0:
-                max_bytes = DEFAULT_REMOTE_TEXT_MAX_BYTES
-
-            text, content_type, final_url = fetch_remote_text(
-                source_url, max_bytes=max_bytes
-            )
-            self._send_json(
-                HTTPStatus.OK,
-                {
-                    "ok": True,
-                    "text": text,
-                    "contentType": content_type,
-                    "sourceUrl": source_url,
-                    "finalUrl": final_url,
-                },
-            )
-        except ValueError as error:
-            self._send_error_json(HTTPStatus.BAD_REQUEST, str(error))
-        except urllib.error.HTTPError as error:
-            self._send_error_json(
-                HTTPStatus.BAD_GATEWAY, f"远程请求失败: HTTP {error.code}"
-            )
-        except urllib.error.URLError as error:
-            self._send_error_json(
-                HTTPStatus.BAD_GATEWAY, f"远程请求失败: {error.reason}"
-            )
-        except Exception as error:
-            self._send_error_json(
-                HTTPStatus.INTERNAL_SERVER_ERROR, f"拉取远程文本失败: {error}"
-            )
+        if not self._require_auth():
+            return
+        source_url, limit = self._fetch_parameters(DEFAULT_REMOTE_TEXT_MAX_BYTES)
+        text, content_type, final_url = fetch_remote_text(source_url, max_bytes=limit)
+        self._send_json(HTTPStatus.OK, {
+            "ok": True, "text": text, "contentType": content_type,
+            "sourceUrl": source_url, "finalUrl": final_url,
+        })
 
     def _handle_assets_cleanup(self) -> None:
         user = self._require_auth()
         if not user:
             return
-        try:
-            payload = self._read_json()
-            active_ids = payload.get("activeIds") or []
-            if not isinstance(active_ids, list):
-                raise ValueError("activeIds 必须是数组")
-            active_ids = [str(i) for i in active_ids if i]
-            # Reject empty activeIds to prevent accidental deletion of all assets
-            if not active_ids:
-                self._send_json(
-                    HTTPStatus.OK,
-                    {"ok": True, "deleted": 0, "skipped": "empty activeIds"},
-                )
-                return
-            grace_days = int(payload.get("graceDays", 30))
-            deleted = self.db.cleanup_unused_assets(active_ids, grace_days=grace_days)
-            self._send_json(
-                HTTPStatus.OK,
-                {"ok": True, "deleted": deleted},
-            )
-        except ValueError as error:
-            self._send_error_json(HTTPStatus.BAD_REQUEST, str(error))
-        except Exception as error:
-            self._send_error_json(
-                HTTPStatus.INTERNAL_SERVER_ERROR, f"清理资产失败: {error}"
-            )
+        payload = self._read_json(1024 * 1024)
+        grace_days = payload.get("graceDays", 30)
+        if type(grace_days) is not int or grace_days < 0:
+            raise RequestError(HTTPStatus.BAD_REQUEST, "graceDays 必须是非负整数")
+        if user["role"] != "admin":
+            grace_days = max(30, grace_days)
+        deleted = self.db.cleanup_unused_assets(grace_days=grace_days)
+        self._send_json(HTTPStatus.OK, {"ok": True, "deleted": deleted})
 
     def _handle_get_asset(self, path: str) -> None:
         match = re.fullmatch(r"/assets/([0-9a-f]{32})(?:\.([a-z0-9]{1,8}))?", path)
@@ -1965,14 +2068,19 @@ class WebNavHandler(BaseHTTPRequestHandler):
             return
 
         content: bytes = row["content"]
-        mime = row["mime"] or "application/octet-stream"
+        mime = bitmap_mime(content)
+        safe = mime is not None and row["mime"] in EXT_BY_MIME
         try:
             self.send_response(HTTPStatus.OK)
-            self.send_header("Content-Type", mime)
+            self.send_header("Content-Type", mime if safe else "application/octet-stream")
             self.send_header("Content-Length", str(len(content)))
-            self.send_header("Cache-Control", "public, max-age=31536000, immutable")
-            self.send_header("ETag", row["sha256"])
-            self._add_cors_headers()
+            if safe:
+                self.send_header("Cache-Control", "public, max-age=31536000, immutable")
+                if re.fullmatch(r"[0-9a-f]{64}", row["sha256"]):
+                    self.send_header("ETag", row["sha256"])
+            else:
+                self.send_header("Content-Disposition", "attachment")
+                self.send_header("Cache-Control", "no-store")
             self.end_headers()
             self.wfile.write(content)
         except (BrokenPipeError, ConnectionError, OSError):
@@ -1981,16 +2089,13 @@ class WebNavHandler(BaseHTTPRequestHandler):
     def _handle_static(
         self, request_path: str, parsed: urllib.parse.ParseResult | None = None
     ) -> None:
-        path = request_path or "/"
-        if path == "/":
+        path = urllib.parse.unquote(request_path)
+        token = None
+        if path in ("/", "/newtab.html"):
             rel = "newtab.html"
         elif path == "/admin":
-            # Verify admin token from query parameter
-            if parsed:
-                qs = urllib.parse.parse_qs(parsed.query or "")
-                token = (qs.get("token") or [None])[0]
-            else:
-                token = None
+            qs = urllib.parse.parse_qs(parsed.query if parsed else "", keep_blank_values=True)
+            token = qs.get("token", [self._cookie(ADMIN_COOKIE_NAME)])[0]
             if not self.db.verify_admin_token(token):
                 self._send_error_json(
                     HTTPStatus.FORBIDDEN,
@@ -1999,25 +2104,26 @@ class WebNavHandler(BaseHTTPRequestHandler):
                 return
             rel = "admin.html"
         else:
-            rel = urllib.parse.unquote(path.lstrip("/"))
-            if not rel:
-                rel = "newtab.html"
+            rel = path.removeprefix("/")
+            parts = rel.split("/")
+            if (not path.startswith("/") or len(parts) < 2 or "\\" in rel or "\x00" in rel
+                    or any(not part or part.startswith(".") for part in parts)
+                    or Path(rel).suffix.lower() not in STATIC_EXTENSIONS.get(parts[0], ())):
+                raise RequestError(HTTPStatus.NOT_FOUND, "文件不存在")
 
-        candidate = (self.static_root / rel).resolve()
-        if not str(candidate).startswith(str(self.static_root.resolve())):
-            self._send_error_json(HTTPStatus.FORBIDDEN, "禁止访问")
-            return
-        if not candidate.exists() or not candidate.is_file():
-            self._send_error_json(HTTPStatus.NOT_FOUND, "文件不存在")
-            return
-
+        root = self.static_root.resolve()
+        candidate = root
         try:
+            for part in rel.split("/"):
+                candidate = candidate / part
+                if candidate.is_symlink():
+                    raise RequestError(HTTPStatus.FORBIDDEN, "禁止访问")
+            candidate = candidate.resolve(strict=True)
+            if not candidate.is_relative_to(root) or not candidate.is_file():
+                raise RequestError(HTTPStatus.FORBIDDEN, "禁止访问")
             data = candidate.read_bytes()
-        except OSError as error:
-            self._send_error_json(
-                HTTPStatus.INTERNAL_SERVER_ERROR, f"读取文件失败: {error}"
-            )
-            return
+        except OSError:
+            raise RequestError(HTTPStatus.NOT_FOUND, "文件不存在") from None
 
         mime, _ = mimetypes.guess_type(str(candidate))
         content_type = mime or "application/octet-stream"
@@ -2032,7 +2138,10 @@ class WebNavHandler(BaseHTTPRequestHandler):
                 ),
             )
             self.send_header("Content-Length", str(len(data)))
-            if candidate.suffix.lower() == ".html":
+            if token:
+                self._set_cookie(ADMIN_COOKIE_NAME, token)
+            if rel in PAGE_CSP:
+                self.send_header("Content-Security-Policy", PAGE_CSP[rel])
                 self.send_header("Cache-Control", "no-store")
             else:
                 self.send_header("Cache-Control", "public, max-age=3600")
@@ -2099,31 +2208,25 @@ class WebNavHandler(BaseHTTPRequestHandler):
             return
         try:
             payload = self._read_json()
-            username = (payload.get("username") or "").strip()
-            password = payload.get("password") or ""
             role = payload.get("role", "user")
-            if not username:
-                raise ValueError("用户名不能为空")
-            if not password:
-                raise ValueError("密码不能为空")
             if role not in ("user", "admin"):
                 raise ValueError("角色必须是 user 或 admin")
-            if self.db.get_user_by_username(username):
-                raise ValueError("用户名已存在")
-
-            new_user = self.db.create_user(username, password, role=role)
-            self.db.seed_user_default_data(new_user["id"])
+            with self.db._transaction():
+                new_user = self.db.create_user(payload.get("username"), payload.get("password"), role=role)
+                self.db.seed_user_default_data(new_user["id"])
             ip = self._get_client_ip()
             self.db.add_admin_log(
                 admin_id=admin["id"],
                 admin_username=admin["username"],
                 action="create_user",
                 target_id=new_user["id"],
-                target_username=username,
+                target_username=new_user["username"],
                 detail=json.dumps({"role": role}),
                 ip=ip,
             )
             self._send_json(HTTPStatus.OK, {"ok": True, "user": new_user})
+        except sqlite3.IntegrityError:
+            self._send_error_json(HTTPStatus.BAD_REQUEST, "用户名已存在")
         except ValueError as error:
             self._send_error_json(HTTPStatus.BAD_REQUEST, str(error))
 
@@ -2156,25 +2259,21 @@ class WebNavHandler(BaseHTTPRequestHandler):
         self._send_json(HTTPStatus.OK, {"ok": True})
 
     def _handle_admin_update_role(self, target_id: str) -> None:
-        admin = self._require_admin()
-        if not admin:
-            return
-        if target_id == admin["id"]:
-            self._send_error_json(HTTPStatus.BAD_REQUEST, "不能修改自己的角色")
-            return
-        target = self.db.get_user_by_id(target_id)
-        if not target:
-            self._send_error_json(HTTPStatus.NOT_FOUND, "用户不存在")
-            return
-        try:
-            payload = self._read_json()
-            new_role = payload.get("role", "")
+        new_role = self._read_json().get("role")
+        with self.db._transaction():
+            admin = self._require_admin()
+            if not admin:
+                return
+            if target_id == admin["id"]:
+                raise RequestError(HTTPStatus.BAD_REQUEST, "不能修改自己的角色")
             if new_role not in ("user", "admin"):
-                raise ValueError("角色必须是 user 或 admin")
-            if target["role"] == "admin" and new_role == "user":
-                if self.db.count_admins() <= 1:
-                    raise ValueError("至少需要保留一个管理员")
+                raise RequestError(HTTPStatus.BAD_REQUEST, "角色必须是 user 或 admin")
+            target = self.db.get_user_by_id(target_id)
+            if not target:
+                raise RequestError(HTTPStatus.NOT_FOUND, "用户不存在")
             old_role = target["role"]
+            if old_role == "admin" and new_role == "user" and self.db.count_admins() <= 1:
+                raise RequestError(HTTPStatus.BAD_REQUEST, "至少需要保留一个管理员")
             self.db.update_user_role(target_id, new_role)
             ip = self._get_client_ip()
             self.db.add_admin_log(
@@ -2186,27 +2285,23 @@ class WebNavHandler(BaseHTTPRequestHandler):
                 detail=json.dumps({"old_role": old_role, "new_role": new_role}),
                 ip=ip,
             )
-            self._send_json(HTTPStatus.OK, {"ok": True})
-        except ValueError as error:
-            self._send_error_json(HTTPStatus.BAD_REQUEST, str(error))
+        self._send_json(HTTPStatus.OK, {"ok": True})
 
     def _handle_admin_reset_password(self, target_id: str) -> None:
         admin = self._require_admin()
         if not admin:
             return
-        target = self.db.get_user_by_id(target_id)
-        if not target:
-            self._send_error_json(HTTPStatus.NOT_FOUND, "用户不存在")
-            return
-        if target["role"] == "admin" and target_id != admin["id"]:
-            self._send_error_json(HTTPStatus.BAD_REQUEST, "不能重置其他管理员的密码")
-            return
         try:
             payload = self._read_json()
-            new_password = payload.get("password", "")
-            if not new_password:
-                raise ValueError("密码不能为空")
-            self.db.update_user_profile(target_id, password=new_password)
+            new_password = payload.get("password") or ""
+            with self.db._transaction():
+                target = self.db.get_user_by_id(target_id)
+                if not target:
+                    raise RequestError(HTTPStatus.NOT_FOUND, "用户不存在")
+                if target["role"] == "admin" and target_id != admin["id"]:
+                    raise ValueError("不能重置其他管理员的密码")
+                self.db.update_user_profile(target_id, password=new_password)
+                self.db.delete_user_sessions(target_id)
             ip = self._get_client_ip()
             self.db.add_admin_log(
                 admin_id=admin["id"],
@@ -2224,9 +2319,17 @@ class WebNavHandler(BaseHTTPRequestHandler):
         admin = self._require_admin()
         if not admin:
             return
-        qs = urllib.parse.parse_qs(parsed.query or "")
-        page = int((qs.get("page") or ["1"])[0])
-        page_size = int((qs.get("pageSize") or ["30"])[0])
+        qs = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
+
+        def page_param(key: str, default: int, maximum: int) -> int:
+            values = qs.get(key, [str(default)])
+            if (len(values) != 1 or not re.fullmatch(r"[0-9]{1,7}", values[0])
+                    or not 1 <= int(values[0]) <= maximum):
+                raise RequestError(HTTPStatus.BAD_REQUEST, "分页参数无效")
+            return int(values[0])
+
+        page = page_param("page", 1, 1000000)
+        page_size = page_param("pageSize", 30, 100)
         logs, total = self.db.get_admin_logs(page, page_size)
         self._send_json(HTTPStatus.OK, {"ok": True, "logs": logs, "total": total})
 
@@ -2236,9 +2339,9 @@ class WebNavHandler(BaseHTTPRequestHandler):
             return
         try:
             payload = self._read_json()
-            before_days = int(payload.get("beforeDays", 30))
-            if before_days < 1:
-                raise ValueError("天数必须大于 0")
+            before_days = payload.get("beforeDays", 30)
+            if type(before_days) is not int or not 1 <= before_days <= 10**9:
+                raise ValueError("天数必须为有效正整数")
             exported, deleted = self.db.cleanup_admin_logs(before_days)
             ip = self._get_client_ip()
             self.db.add_admin_log(
@@ -2267,7 +2370,7 @@ class WebNavHandler(BaseHTTPRequestHandler):
             detail=json.dumps({"note": "admin token regenerated"}),
             ip=ip,
         )
-        self._send_json(HTTPStatus.OK, {"ok": True, "token": new_token})
+        self._send_json(HTTPStatus.OK, {"ok": True, "token": new_token}, admin_token=new_token)
 
 
 # ---------------------------------------------------------------------------
@@ -2292,18 +2395,17 @@ def setup_admin(db: Database) -> str | None:
             print(f"Promoted user '{first['username']}' to admin")
 
         # Ensure admin token exists (compatibility with upgrades)
-        if not db.get_setting("admin_token"):
+        if not db.get_setting("admin_token_hash"):
             token = db.generate_admin_token()
             print(f"\n{'=' * 50}")
             print("  WebNav 管理员令牌已自动生成（升级兼容）")
-            print(f"  令牌: {token}")
             print(f"  管理面板: /admin?token={token}")
             print(f"{'=' * 50}\n")
         return admin_id
 
     # No users yet
     admin_user = os.environ.get("WEBNAV_ADMIN_USER", "").strip()
-    admin_pass = os.environ.get("WEBNAV_ADMIN_PASSWORD", "").strip()
+    admin_pass = os.environ.get("WEBNAV_ADMIN_PASSWORD", "")
 
     if admin_user and admin_pass:
         print(f"Creating admin user from environment: {admin_user}")
@@ -2319,9 +2421,8 @@ def setup_admin(db: Database) -> str | None:
         )
         print(f"Admin user created: {admin_user} (id: {new_admin['id']})")
         print(f"\n{'=' * 50}")
-        print(f"  管理员令牌: {token}")
         print(f"  管理面板: /admin?token={token}")
-        print(f"  请妥善保管此令牌！")
+        print("  请妥善保管此令牌！")
         print(f"{'=' * 50}\n")
         return new_admin["id"]
 
@@ -2346,7 +2447,14 @@ def parse_args() -> argparse.Namespace:
 def main() -> None:
     args = parse_args()
     data_dir = Path(args.data_dir).resolve()
-    db = Database(data_dir / "webnav.db")
+    db_path = data_dir / "webnav.db"
+    for path in (data_dir, db_path, data_dir / "webnav.db-wal", data_dir / "webnav.db-shm"):
+        if path.exists() and not os.access(path, os.W_OK):
+            raise SystemExit(
+                f"无法写入 {path}。请检查数据目录及 SQLite 文件的写权限，"
+                "WebNav 容器默认使用 UID/GID 1000:1000。"
+            )
+    db = Database(db_path)
 
     admin_id = setup_admin(db)
 
@@ -2380,22 +2488,15 @@ def main() -> None:
 
     # Startup: auto-cleanup stale orphan assets (>30 days, unreferenced)
     try:
-        cleaned = db.auto_cleanup_stale_assets(max_age_days=30)
+        cleaned = db.cleanup_unused_assets(30)
         if cleaned > 0:
             print(f"Startup cleanup: removed {cleaned} stale asset(s)")
     except Exception as e:
         print(f"Startup cleanup warning: {e}")
 
-    server = ThreadingHTTPServer((args.host, args.port), WebNavHandler)
+    server = WebNavServer((args.host, args.port), WebNavHandler)
     print(f"\nWebNav server listening on http://{args.host}:{args.port}")
     print(f"SQLite DB: {data_dir / 'webnav.db'}")
-    admin_token = db.get_setting("admin_token")
-    if admin_token:
-        print(
-            f"Admin panel: http://{args.host}:{args.port}/admin?token={admin_token}\n"
-        )
-    else:
-        print("Admin panel: 待初始化后可用\n")
 
     try:
         server.serve_forever()
