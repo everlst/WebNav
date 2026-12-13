@@ -65,10 +65,11 @@ const IMPORT_MODES = {
 const MAX_CACHED_ICON_BYTES = 500 * 1024;
 const DEFAULT_EXTERNAL_FETCH_MAX_BYTES = 30 * 1024 * 1024;
 const DEFAULT_EXTERNAL_TEXT_FETCH_MAX_BYTES = 1024 * 1024;
-const LOCAL_ASSET_PATH_PATTERN = /^\/assets\/[0-9a-f]{32}(?:\.(?:png|jpe?g|webp|gif|ico|avif))?$/i;
+const LOCAL_ASSET_PATH_PATTERN = /^\/assets\/[0-9a-f]{32}(?:\.[a-z0-9]{1,8})?$/i;
 const api = window.webnavApi;
-const BITMAP_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif',
-    'image/x-icon', 'image/vnd.microsoft.icon', 'image/avif']);
+const BITMAP_TYPES = new Set(['image/png', 'image/jpeg', 'image/jpg', 'image/webp', 'image/gif',
+    'image/bmp', 'image/x-icon', 'image/vnd.microsoft.icon', 'image/ico', 'image/icon', 'image/avif',
+    'image/svg+xml']);
 
 function isBitmapMime(type) {
     return typeof type === 'string' && BITMAP_TYPES.has(type.split(';')[0].trim().toLowerCase());
@@ -6640,7 +6641,7 @@ function normalizeNativeBookmark(bm, used = new Set()) {
     if (!bm || typeof bm !== 'object' || Array.isArray(bm)) return null;
     const title = textField(bm.title, textField(bm.name));
     const icon = typeof bm.icon === 'string' && bm.icon.startsWith('data:image/svg+xml,')
-        ? migrateSwatchIcon(bm.icon) : safeIconUrl(bm.icon);
+        ? (migrateSwatchIcon(bm.icon) || safeIconUrl(bm.icon)) : safeIconUrl(bm.icon);
     if (bm.type === 'folder') {
         if (!Array.isArray(bm.children)) return null;
         const folder = {
@@ -7597,7 +7598,7 @@ function setupEventListeners() {
         if (!file) return;
         if (file.type && !isBitmapMime(file.type)) {
             event.target.value = '';
-            return alert('请选择 PNG、JPEG、WebP、GIF、ICO 或 AVIF 图片。');
+            return alert('请选择 PNG、JPEG、WebP、GIF、ICO、BMP、AVIF 或 SVG 图片。');
         }
         selectedCustomIconSrc = '';
         const preview = await blobToDataUrl(file).catch(() => '');

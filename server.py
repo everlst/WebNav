@@ -76,8 +76,10 @@ EXT_BY_MIME = {
     "image/webp": "webp",
     "image/avif": "avif",
     "image/gif": "gif",
+    "image/bmp": "bmp",
     "image/x-icon": "ico",
     "image/vnd.microsoft.icon": "ico",
+    "image/svg+xml": "svg",
 }
 STATIC_EXTENSIONS = {
     "css": {".css"},
@@ -144,8 +146,10 @@ def bitmap_mime(content: bytes) -> str | None:
         return "image/gif"
     if content.startswith(b"RIFF") and content[8:12] == b"WEBP":
         return "image/webp"
-    if content.startswith(b"\x00\x00\x01\x00") and int.from_bytes(content[4:6], "little"):
+    if content.startswith((b"\x00\x00\x01\x00", b"\x00\x00\x02\x00")) and int.from_bytes(content[4:6], "little"):
         return "image/x-icon"
+    if content.startswith(b"BM") and len(content) >= 26:
+        return "image/bmp"
     if content[4:8] == b"ftyp":
         brands = (b"avif", b"avis")
         box_end = min(int.from_bytes(content[:4], "big"), len(content), 4096)
@@ -154,6 +158,53 @@ def bitmap_mime(content: bytes) -> str | None:
         ):
             return "image/avif"
     return None
+
+
+SVG_UNSAFE = re.compile(
+    r"<!entity\b|<\s*script\b|<\s*foreignobject\b|\bon[a-z]+\s*=|(?:java|vb)script\s*:|data\s*:\s*text/html",
+    re.IGNORECASE,
+)
+
+
+def svg_mime(content: bytes, *, strict: bool = False) -> str | None:
+    if not content or len(content) > 2 * 1024 * 1024:
+        return None
+    try:
+        text = content.decode("utf-8").lstrip("\ufeff")
+    except UnicodeDecodeError:
+        return None
+    if re.search(r"<!entity\b", text, re.IGNORECASE):
+        return None
+    pos = 0
+    length = len(text)
+    while pos < length:
+        while pos < length and text[pos].isspace():
+            pos += 1
+        if text.startswith("<?", pos):
+            end = text.find("?>", pos + 2)
+            if end < 0:
+                return None
+            pos = end + 2
+        elif text.startswith("<!--", pos):
+            end = text.find("-->", pos + 4)
+            if end < 0:
+                return None
+            pos = end + 3
+        elif text[pos:pos + 9].lower() == "<!doctype":
+            end = text.find(">", pos + 9)
+            if end < 0 or not re.match(r"<!doctype\s+svg\b", text[pos:end + 1], re.IGNORECASE):
+                return None
+            pos = end + 1
+        else:
+            break
+    body = text[pos:]
+    if not re.match(r"<svg(?:\s|>|/)", body, re.IGNORECASE):
+        return None
+    if "</svg>" not in body.lower() and not body.rstrip().endswith("/>"):
+        return None
+    if strict and SVG_UNSAFE.search(text):
+        return None
+    return "image/svg+xml"
 
 
 def validate_username(value: Any) -> str:
@@ -803,7 +854,7 @@ class Database:
         *,
         asset_id: str | None = None,
     ) -> dict[str, Any]:
-        mime = bitmap_mime(content)
+        mime = bitmap_mime(content) or svg_mime(content, strict=True)
         if not mime or len(content) > DEFAULT_REMOTE_ASSET_MAX_BYTES:
             raise ValueError("不支持的图片格式或大小")
         ext = EXT_BY_MIME[mime]
@@ -1111,7 +1162,7 @@ def read_archive(archive: zipfile.ZipFile):
             continue
         else:
             match = re.fullmatch(
-                r"assets/([0-9a-f]{32})\.(?:png|jpe?g|webp|gif|ico|avif)", entry.filename, re.I
+                r"assets/([0-9a-f]{32})\.(?:png|jpe?g|webp|gif|ico|avif|bmp|svg|bin)", entry.filename, re.I
             )
             if not match or match[1].lower() in assets:
                 raise ValueError("ZIP 条目无效或重复")
@@ -1437,7 +1488,7 @@ class WebNavHandler(BaseHTTPRequestHandler):
         self.send_header("X-Frame-Options", "DENY")
         self.send_header("Referrer-Policy", "no-referrer")
         if getattr(self, "path", "").startswith("/assets/"):
-            self.send_header("Content-Security-Policy", "default-src 'none'; sandbox")
+            self.send_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; sandbox")
         self._add_cors_headers()
         super().end_headers()
 
@@ -1894,7 +1945,7 @@ class WebNavHandler(BaseHTTPRequestHandler):
             referenced_ids = {match[1].lower() for match in ASSET_REFERENCE.finditer(text)}
             for asset_id in referenced_ids:
                 row = self.db.get_asset(asset_id)
-                if row and (mime := bitmap_mime(row["content"])):
+                if row and (mime := bitmap_mime(row["content"]) or svg_mime(row["content"])):
                     archive.writestr(f"assets/{asset_id}.{EXT_BY_MIME[mime]}", row["content"])
         export_bytes = buf.getvalue()
         self.send_response(HTTPStatus.OK)
@@ -2161,11 +2212,14 @@ class WebNavHandler(BaseHTTPRequestHandler):
             return
 
         content: bytes = row["content"]
-        mime = bitmap_mime(content)
-        safe = mime is not None and row["mime"] in EXT_BY_MIME
+        mime = bitmap_mime(content) or svg_mime(content)
+        safe = mime is not None
         try:
             self.send_response(HTTPStatus.OK)
-            self.send_header("Content-Type", mime if safe else "application/octet-stream")
+            if mime == "image/svg+xml":
+                self.send_header("Content-Type", "image/svg+xml; charset=utf-8")
+            else:
+                self.send_header("Content-Type", mime if safe else "application/octet-stream")
             self.send_header("Content-Length", str(len(content)))
             if safe:
                 self.send_header("Cache-Control", "public, max-age=31536000, immutable")
