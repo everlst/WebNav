@@ -1337,15 +1337,37 @@ def allowed_origin(origin: str) -> bool:
     return bool(normalized) and any(normalized == normalized_origin(entry) for entry in origins)
 
 
+DEFAULT_TRUSTED_PROXY_NETS = (
+    ipaddress.ip_network("127.0.0.0/8"),
+    ipaddress.ip_network("::1/128"),
+    ipaddress.ip_network("10.0.0.0/8"),
+    ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("192.168.0.0/16"),
+    ipaddress.ip_network("fc00::/7"),
+    ipaddress.ip_network("fe80::/10"),
+)
+
+
 def trusted_proxy(address: str) -> bool:
-    for entry in os.environ.get("WEBNAV_TRUSTED_PROXIES", "").split(","):
-        if entry.strip():
-            try:
-                if ipaddress.ip_address(address) in ipaddress.ip_network(entry.strip(), strict=False):
-                    return True
-            except ValueError:
-                continue
-    return False
+    try:
+        ip = ipaddress.ip_address(address)
+    except ValueError:
+        return False
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
+        ip = ip.ipv4_mapped
+    configured = os.environ.get("WEBNAV_TRUSTED_PROXIES")
+    if configured is not None:
+        if configured.strip().lower() in ("", "none", "off", "0"):
+            return False
+        for entry in configured.split(","):
+            if entry.strip():
+                try:
+                    if ip in ipaddress.ip_network(entry.strip(), strict=False):
+                        return True
+                except ValueError:
+                    continue
+        return False
+    return any(ip in net for net in DEFAULT_TRUSTED_PROXY_NETS)
 
 
 class WebNavServer(ThreadingHTTPServer):
@@ -1531,7 +1553,7 @@ class WebNavHandler(BaseHTTPRequestHandler):
         self._send_error_json(HTTPStatus.NOT_FOUND, "接口不存在")
 
     def _check_write(self) -> None:
-        expected = self._absolute_url("")
+        expected = self._expected_origins()
         for name in ("Origin", "Referer", "Host", "Content-Length", "Content-Type", "X-CSRF-Token"):
             if len(self.headers.get_all(name, [])) > 1:
                 raise RequestError(HTTPStatus.BAD_REQUEST, "请求头重复")
@@ -1540,9 +1562,9 @@ class WebNavHandler(BaseHTTPRequestHandler):
         origin = self.headers.get("Origin")
         referer = self.headers.get("Referer")
         if origin is not None:
-            if normalized_origin(origin) != expected and not allowed_origin(origin):
+            if normalized_origin(origin) not in expected and not allowed_origin(origin):
                 raise RequestError(HTTPStatus.FORBIDDEN, "请求来源无效")
-        elif referer is not None and normalized_origin(referer, referer=True) != expected:
+        elif referer is not None and normalized_origin(referer, referer=True) not in expected:
             raise RequestError(HTTPStatus.FORBIDDEN, "请求来源无效")
 
     def _read_body(self, max_bytes: int) -> bytes:
@@ -1597,11 +1619,37 @@ class WebNavHandler(BaseHTTPRequestHandler):
     def _send_error_json(self, status: HTTPStatus, message: str) -> None:
         self._send_json(status, {"ok": False, "error": message})
 
+    def _expected_origins(self) -> set[str]:
+        secure = self._is_secure()
+        schemes = ("https",) if secure else ("http", "https")
+        hosts: list[str] = []
+        raw_host = self.headers.get("Host", "").strip()
+        if raw_host:
+            hosts.append(raw_host)
+        if trusted_proxy(self.client_address[0]):
+            xf_host = self.headers.get("X-Forwarded-Host", "").split(",")[0].strip()
+            if xf_host:
+                hosts.append(xf_host)
+            xf_port = self.headers.get("X-Forwarded-Port", "").split(",")[0].strip()
+            if re.fullmatch(r"[0-9]{1,5}", xf_port):
+                for host in list(hosts):
+                    if not (host.startswith("[") and "]:" in host) and (":" not in host or host.endswith("]")):
+                        hosts.append(f"{host}:{xf_port}")
+        origins = {
+            origin
+            for scheme in schemes
+            for host in hosts
+            if (origin := normalized_origin(f"{scheme}://{host}"))
+        }
+        if not origins:
+            raise RequestError(HTTPStatus.BAD_REQUEST, "Host 无效")
+        return origins
+
     def _absolute_url(self, path: str) -> str:
         proto = "https" if self._is_secure() else "http"
-        host = self.headers.get("Host", "")
+        host = self.headers.get("Host", "").strip()
         if trusted_proxy(self.client_address[0]):
-            forwarded = self.headers.get("X-Forwarded-Host", "").split(",")[-1].strip()
+            forwarded = self.headers.get("X-Forwarded-Host", "").split(",")[0].strip()
             if forwarded and normalized_origin(f"{proto}://{forwarded}"):
                 host = forwarded
         origin = normalized_origin(f"{proto}://{host}")
@@ -1612,7 +1660,7 @@ class WebNavHandler(BaseHTTPRequestHandler):
     def _is_secure(self) -> bool:
         if os.environ.get("WEBNAV_SECURE_COOKIES") == "1" or isinstance(self.connection, ssl.SSLSocket):
             return True
-        proto = self.headers.get("X-Forwarded-Proto", "").split(",")[-1].strip().lower()
+        proto = self.headers.get("X-Forwarded-Proto", "").split(",")[0].strip().lower()
         return trusted_proxy(self.client_address[0]) and proto == "https"
 
     def _get_client_ip(self) -> str:
@@ -2170,9 +2218,21 @@ class WebNavHandler(BaseHTTPRequestHandler):
         except OSError:
             raise RequestError(HTTPStatus.NOT_FOUND, "文件不存在") from None
 
+        etag = f'"{hashlib.sha256(data).hexdigest()[:16]}"'
+        cache_control = (
+            "no-store"
+            if rel in PAGE_CSP
+            else ("no-cache" if rel.endswith((".js", ".css")) else "public, max-age=3600")
+        )
         mime, _ = mimetypes.guess_type(str(candidate))
         content_type = mime or "application/octet-stream"
         try:
+            if rel not in PAGE_CSP and self.headers.get("If-None-Match") == etag:
+                self.send_response(HTTPStatus.NOT_MODIFIED)
+                self.send_header("ETag", etag)
+                self.send_header("Cache-Control", cache_control)
+                self.end_headers()
+                return
             self.send_response(HTTPStatus.OK)
             self.send_header(
                 "Content-Type",
@@ -2187,9 +2247,9 @@ class WebNavHandler(BaseHTTPRequestHandler):
                 self._set_cookie(ADMIN_COOKIE_NAME, token)
             if rel in PAGE_CSP:
                 self.send_header("Content-Security-Policy", PAGE_CSP[rel])
-                self.send_header("Cache-Control", "no-store")
             else:
-                self.send_header("Cache-Control", "public, max-age=3600")
+                self.send_header("ETag", etag)
+            self.send_header("Cache-Control", cache_control)
             self.end_headers()
             self.wfile.write(data)
         except (BrokenPipeError, ConnectionError, OSError):
@@ -2496,8 +2556,7 @@ def main() -> None:
     for path in (data_dir, db_path, data_dir / "webnav.db-wal", data_dir / "webnav.db-shm"):
         if path.exists() and not os.access(path, os.W_OK):
             raise SystemExit(
-                f"无法写入 {path}。请检查数据目录及 SQLite 文件的写权限，"
-                "WebNav 容器默认使用 UID/GID 1000:1000。"
+                f"无法写入 {path}。请检查数据目录及 SQLite 文件的写权限。"
             )
     db = Database(db_path)
 
