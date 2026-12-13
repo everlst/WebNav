@@ -631,7 +631,6 @@ function moveBookmarkTo(bookmarkId, targetCategoryId, targetFolderId = null, tar
     
     const updateDOM = () => {
         renderApp({ skipAnimation: true, reorder: isSameList });
-        refreshOpenFolderView({ skipAnimation: true, reorder: isSameList });
     };
 
     if (document.startViewTransition) {
@@ -767,6 +766,7 @@ const els = {
     profileModal: document.getElementById('profileModal'),
     profileForm: document.getElementById('profileForm'),
     profileUsername: document.getElementById('profileUsername'),
+    profileCurrentPassword: document.getElementById('profileCurrentPassword'),
     profilePassword: document.getElementById('profilePassword'),
     profilePasswordConfirm: document.getElementById('profilePasswordConfirm'),
     profileInvalidateSessions: document.getElementById('profileInvalidateSessions'),
@@ -800,11 +800,17 @@ async function authFetch(url, options = {}) {
 async function checkAuth() {
     try {
         const resp = await authFetch('/api/auth/me');
-        if (!resp.ok) return null;
         const data = await resp.json();
-        if (data.ok && data.user) return data.user;
+        if (resp.ok && data.ok && data.user) return { user: data.user };
+        if (resp.status === 401 && typeof data.needsSetup === 'boolean') {
+            return { needsSetup: data.needsSetup };
+        }
     } catch (_) {}
-    return null;
+    try {
+        const resp = await authFetch('/api/setup/status');
+        if (resp.ok) return await resp.json();
+    } catch (_) {}
+    return {};
 }
 
 function showLoginOverlay() {
@@ -868,12 +874,52 @@ function showLoginError(msg) {
 }
 
 async function handleLogout() {
+    await flushSaveData();
     try {
         await authFetch('/api/auth/logout', { method: 'POST' });
     } catch (_) {}
-    currentUser = null;
+    clearUserSession();
+}
+
+function clearUserSession() {
+    clearEmergencyBackup();
+    clearTimeout(saveDataDebounceTimer);
+    saveDataDebounceTimer = null;
+    pendingSaveResolvers.forEach(({ resolve }) => resolve());
+    pendingSaveResolvers = [];
+    appData = { categories: [], activeCategory: null };
+    appSettings = mergeSettingsWithDefaults();
+    _dataFromServer = false;
+    uncachedIconReport = [];
+    isRetryingUncachedIcons = false;
+    _brokenAssetIds.clear();
+    iconRetryAfter.clear();
+    pendingIconRequests.clear();
+    els.bookmarkGrid.replaceChildren();
+    els.categoryList.replaceChildren();
+    els.bookmarkCategory.replaceChildren();
+    els.folderContent?.replaceChildren();
+    if (els.folderModalTitle) els.folderModalTitle.textContent = '';
+    els.uncachedIconList?.replaceChildren();
+    els.bookmarkForm?.reset();
+    els.categoryForm?.reset();
+    autoIconLoadId++;
+    isFetchingAutoIcons = false;
+    lastAutoIconUrl = '';
+    if (els.bookmarkSearchInput) els.bookmarkSearchInput.value = '';
+    els.clearBookmarkSearch?.classList.add('hidden');
+    clearBookmarkSearch();
+    if (batchSelectState.enabled) toggleBatchSelectMode(false);
+    closeModals();
+    closeProfileModal();
+    els.profileForm?.reset();
+    els.setupForm?.reset();
+    if (els.setupTokenValue) els.setupTokenValue.textContent = '';
+    if (els.userMenuName) els.userMenuName.textContent = '';
+    if (els.userMenuRole) els.userMenuRole.textContent = '';
     closeUserMenu();
     updateUserUI(null);
+    applyBackgroundFromSettings();
     showLoginOverlay();
 }
 
@@ -901,6 +947,7 @@ function openProfileModal() {
     closeUserMenu();
     if (!currentUser) return;
     if (els.profileUsername) els.profileUsername.value = currentUser.username;
+    if (els.profileCurrentPassword) els.profileCurrentPassword.value = '';
     if (els.profilePassword) els.profilePassword.value = '';
     if (els.profilePasswordConfirm) els.profilePasswordConfirm.value = '';
     if (els.profileInvalidateSessions) els.profileInvalidateSessions.checked = false;
@@ -919,12 +966,17 @@ async function handleProfileSubmit(e) {
     if (els.profileSuccess) els.profileSuccess.classList.add('hidden');
 
     const newUsername = (els.profileUsername?.value || '').trim();
+    const currentPassword = els.profileCurrentPassword?.value || '';
     const newPassword = els.profilePassword?.value || '';
     const confirmPassword = els.profilePasswordConfirm?.value || '';
     const invalidateOthers = els.profileInvalidateSessions?.checked || false;
 
     if (!newUsername) {
         showProfileError('用户名不能为空');
+        return;
+    }
+    if (newPassword && !currentPassword) {
+        showProfileError('修改密码时请输入当前密码');
         return;
     }
     if (newPassword && newPassword !== confirmPassword) {
@@ -934,6 +986,7 @@ async function handleProfileSubmit(e) {
 
     const payload = { username: newUsername };
     if (newPassword) {
+        payload.currentPassword = currentPassword;
         payload.password = newPassword;
         payload.invalidateOtherSessions = invalidateOthers;
     }
@@ -954,6 +1007,7 @@ async function handleProfileSubmit(e) {
             els.profileSuccess.textContent = '资料已更新';
             els.profileSuccess.classList.remove('hidden');
         }
+        if (els.profileCurrentPassword) els.profileCurrentPassword.value = '';
         if (els.profilePassword) els.profilePassword.value = '';
         if (els.profilePasswordConfirm) els.profilePasswordConfirm.value = '';
     } catch (err) {
@@ -965,59 +1019,6 @@ function showProfileError(msg) {
     if (els.profileError) {
         els.profileError.textContent = msg;
         els.profileError.classList.remove('hidden');
-    }
-}
-
-async function loadDataAfterLogin() {
-    // Re-load storage data after successful login
-    const localResult = await new Promise(resolve => {
-        chrome.storage.local.get([
-            STORAGE_KEYS.SETTINGS,
-            STORAGE_KEYS.BACKGROUND_IMAGE,
-            STORAGE_KEYS.DATA
-        ], resolve);
-    });
-
-    const storageLoadFailed = !!(localResult && localResult.__storageError);
-    if (storageLoadFailed) {
-        console.warn('loadDataAfterLogin: 从服务器加载数据失败，保留当前数据');
-    }
-
-    if (localResult[STORAGE_KEYS.SETTINGS]) {
-        appSettings = mergeSettingsWithDefaults(localResult[STORAGE_KEYS.SETTINGS]);
-    }
-    let localSnapshot = localResult[STORAGE_KEYS.DATA];
-
-    // 如果服务器加载失败，尝试恢复紧急备份
-    if (!localSnapshot && storageLoadFailed) {
-        localSnapshot = tryRestoreEmergencyBackup();
-    }
-
-    if (localSnapshot && Array.isArray(localSnapshot.categories)) {
-        appData = localSnapshot;
-        ensureActiveCategory();
-    }
-    if (appData.categories && appData.categories.length > 0) {
-        appData.activeCategory = appData.categories[0].id;
-    }
-    renderApp();
-    if (els.searchEngineSelect) {
-        els.searchEngineSelect.value = appSettings.searchEngine || 'google';
-        updateSearchPlaceholder(appSettings.searchEngine || 'google');
-    }
-    setupEventListeners();
-    syncResponsiveLayout();
-    updateBackgroundControlsUI();
-    await applyBackgroundFromSettings();
-
-    const container = document.querySelector('.container');
-    if (container) {
-        requestAnimationFrame(() => {
-            requestAnimationFrame(() => {
-                container.classList.add('visible');
-                document.body.classList.add('bg-ready');
-            });
-        });
     }
 }
 
@@ -1034,11 +1035,7 @@ function setupAuthEventListeners() {
     if (els.setupContinueBtn) els.setupContinueBtn.addEventListener('click', handleSetupContinue);
 
     // 监听 401 事件（来自 chrome-adapter.js）
-    window.addEventListener('webnav:unauthorized', () => {
-        currentUser = null;
-        updateUserUI(null);
-        showLoginOverlay();
-    });
+    window.addEventListener('webnav:unauthorized', clearUserSession);
 
     // 点击模态框外部关闭 profile modal
     if (els.profileModal) {
@@ -1216,46 +1213,20 @@ async function initializeApp() {
     syncThemeWithSystem();
     setupAuthEventListeners();
 
-    // ---- 检查是否需要首次设置 ----
-    try {
-        const setupResp = await fetch('/api/setup/status');
-        if (setupResp.ok) {
-            const setupData = await setupResp.json();
-            if (setupData.ok && setupData.needsSetup) {
-                showSetupOverlay();
-                const container = document.querySelector('.container');
-                if (container) {
-                    requestAnimationFrame(() => {
-                        requestAnimationFrame(() => {
-                            container.classList.add('visible');
-                            document.body.classList.add('bg-ready');
-                        });
-                    });
-                }
-                return;
-            }
-        }
-    } catch (_) {}
-
-    // ---- 认证检查 ----
-    const user = await checkAuth();
+    const { user, needsSetup } = await checkAuth();
     if (!user) {
-        showLoginOverlay();
-        // 仍然渲染基础 UI（空状态）
-        const container = document.querySelector('.container');
-        if (container) {
-            requestAnimationFrame(() => {
-                requestAnimationFrame(() => {
-                    container.classList.add('visible');
-                    document.body.classList.add('bg-ready');
-                });
-            });
-        }
+        if (needsSetup) showSetupOverlay();
+        else showLoginOverlay();
+        document.querySelector('.container')?.classList.add('visible');
+        document.body.classList.add('bg-ready');
         return;
     }
     updateUserUI(user);
-    // ---- 认证通过，继续正常初始化 ----
-    
+    await loadDataAfterLogin();
+}
+
+async function loadDataAfterLogin() {
+    const userId = currentUser.id;
     // 并行加载所有本地数据（设置、历史背景图、数据）
     const localDataPromise = new Promise(resolve => {
         chrome.storage.local.get([
@@ -1267,6 +1238,7 @@ async function initializeApp() {
 
     // 1. 等待本地数据加载
     const localResult = await localDataPromise;
+    if (currentUser?.id !== userId) return;
 
     // 检测是否为请求失败（区别于"无数据"）
     const storageLoadFailed = !!(localResult && localResult.__storageError);
@@ -1275,21 +1247,7 @@ async function initializeApp() {
     }
 
     // 2. 初始化设置
-    if (localResult[STORAGE_KEYS.SETTINGS]) {
-        appSettings = mergeSettingsWithDefaults(localResult[STORAGE_KEYS.SETTINGS]);
-        appSettings = restoreLegacyBackgroundImage(appSettings, localResult[STORAGE_KEYS.BACKGROUND_IMAGE]);
-        // 仅在成功加载设置后才保存（用于规范化/迁移）
-        saveSettings();
-    } else if (!storageLoadFailed) {
-        // 确实没有设置数据（首次使用），使用默认值
-        appSettings = mergeSettingsWithDefaults();
-        appSettings = restoreLegacyBackgroundImage(appSettings, localResult[STORAGE_KEYS.BACKGROUND_IMAGE]);
-        saveSettings();
-    } else {
-        // 请求失败导致没有设置数据，使用默认值但不写回服务器
-        appSettings = mergeSettingsWithDefaults();
-        // 不调用 saveSettings()，避免用默认值覆盖服务端真实数据
-    }
+    initializeSettings(localResult);
 
     setupLocalOnlyUi();
     applyUiOpacity(appSettings.uiOpacity);
@@ -1298,6 +1256,7 @@ async function initializeApp() {
 
     // 3. 先用本地数据准备界面（但不渲染）
     let localSnapshot = localResult[STORAGE_KEYS.DATA];
+    _dataFromServer = !storageLoadFailed && !!localSnapshot;
 
     // 如果从服务器加载失败，尝试恢复紧急备份
     if (!localSnapshot && storageLoadFailed) {
@@ -1307,6 +1266,8 @@ async function initializeApp() {
     if (localSnapshot && Array.isArray(localSnapshot.categories)) {
         appData = localSnapshot;
         ensureActiveCategory();
+    } else {
+        appData = deepClone(DEFAULT_DATA);
     }
 
     // 每次新建标签页都重置到第一个分类
@@ -1314,9 +1275,13 @@ async function initializeApp() {
         appData.activeCategory = appData.categories[0].id;
     }
 
-    // 5. 并行准备背景和渲染界面
-    // 先渲染 DOM（但容器仍然透明）
     renderApp();
+    document.querySelector('.container')?.classList.add('visible');
+    if (appSettings.background.image) document.body.classList.remove('bg-ready');
+    else document.body.classList.add('bg-ready');
+    applyBackgroundFromSettings().then(() => {
+        if (currentUser?.id === userId) document.body.classList.add('bg-ready');
+    });
     if (els.searchEngineSelect) {
         els.searchEngineSelect.value = appSettings.searchEngine || 'google';
         updateSearchPlaceholder(appSettings.searchEngine || 'google');
@@ -1325,34 +1290,12 @@ async function initializeApp() {
     syncResponsiveLayout();
     updateBackgroundControlsUI();
 
-    // 6. 等待背景图准备完成
-    await applyBackgroundFromSettings();
-
-    // 7. 背景和内容同时淡入
-    const container = document.querySelector('.container');
-    if (container) {
-        // 使用 requestAnimationFrame 确保浏览器已完成布局
-        requestAnimationFrame(() => {
-            requestAnimationFrame(() => {
-                container.classList.add('visible');
-                // 同时为 body 添加背景淡入标记
-                document.body.classList.add('bg-ready');
-            });
-        });
-    }
-
-    // 8. 图标缓存已在编辑时按需获取，无需批量预热
     if (LOCAL_ONLY_MODE) {
-        setTimeout(() => {
-            warmIconCacheForBookmarks().then(() => {
-                // 预热完成后执行审计，检测仍未缓存的图标
-                auditIconCacheStatus();
-            });
+        setTimeout(async () => {
+            if (currentUser?.id !== userId) return;
+            await warmIconCacheForBookmarks();
+            if (currentUser?.id === userId) auditIconCacheStatus();
         }, 600);
-        // 启动时也做一次快速审计（预热之前），输出日志
-        setTimeout(() => {
-            auditIconCacheStatus();
-        }, 100);
     }
 }
 
@@ -1366,20 +1309,18 @@ function maybeSyncBackgroundFromDataQuiet(data) {
         current.source === bg.source &&
         current.opacity === bg.opacity;
     
-    if (isSameBackground) {
-        appSettings.background = normalizeBackgroundSettings({ ...current, ...bg });
-        saveSettings();
-        return false;
-    }
-    return maybeSyncBackgroundFromData(data, { saveSettingsFlag: true });
+    if (isSameBackground) return false;
+    return maybeSyncBackgroundFromData(data);
 }
 
 // 检查并同步最新数据（页面重新可见时调用）
 async function checkAndSyncLatestData() {
+    if (!currentUser) return;
+    const userId = currentUser.id;
     try {
         // 从本地存储读取最新数据
         const localSnapshot = await readLocalDataSnapshot();
-        if (!localSnapshot || !Array.isArray(localSnapshot.categories)) {
+        if (currentUser?.id !== userId || !localSnapshot || !Array.isArray(localSnapshot.categories)) {
             return;
         }
         
@@ -1404,8 +1345,9 @@ async function checkAndSyncLatestData() {
             renderApp({ skipAnimation: true });
             
             // 同步背景和 UI 透明度
-            maybeSyncBackgroundFromDataQuiet(localSnapshot);
-            maybeSyncUiOpacityFromData(localSnapshot, { saveSettingsFlag: true });
+            const backgroundChanged = maybeSyncBackgroundFromDataQuiet(localSnapshot);
+            const opacityChanged = maybeSyncUiOpacityFromData(localSnapshot);
+            if (backgroundChanged || opacityChanged) saveSettings();
         }
         
     } catch (error) {
@@ -1420,7 +1362,6 @@ function computeDataHash(data) {
         // 只比较关键字段，忽略运行时状态
         const keyData = {
             categories: data.categories,
-            activeCategory: data.activeCategory,
             // 包含背景相关字段，确保跨设备仅背景变更时也能被检测到
             background: normalizeBackgroundSettings(data.background),
             uiOpacity: normalizeUiOpacity(data.uiOpacity)
@@ -1464,25 +1405,25 @@ function restoreLegacyBackgroundImage(settings, legacyImage) {
     };
 }
 
+function initializeSettings(result) {
+    const stored = result[STORAGE_KEYS.SETTINGS];
+    const hasLegacyImage = Object.hasOwn(result, STORAGE_KEYS.BACKGROUND_IMAGE);
+    appSettings = restoreLegacyBackgroundImage(stored, result[STORAGE_KEYS.BACKGROUND_IMAGE]);
+    const changed = stored && (
+        Object.keys(DEFAULT_SETTINGS).some(key => key !== 'background' && stored[key] !== appSettings[key]) ||
+        Object.keys(DEFAULT_BACKGROUND).some(key => stored.background?.[key] !== appSettings.background[key])
+    );
+    if (!result.__storageError && (changed || hasLegacyImage)) {
+        saveSettings({ removeLegacyImage: hasLegacyImage });
+    } else if (!result.__storageError) {
+        syncCustomDomainToLocalStorage(appSettings.customDomain);
+    }
+}
+
 async function loadSettings() {
     return new Promise((resolve) => {
         chrome.storage.local.get([STORAGE_KEYS.SETTINGS, STORAGE_KEYS.BACKGROUND_IMAGE], (result) => {
-            const storageLoadFailed = !!(result && result.__storageError);
-            if (result[STORAGE_KEYS.SETTINGS]) {
-                appSettings = restoreLegacyBackgroundImage(result[STORAGE_KEYS.SETTINGS], result[STORAGE_KEYS.BACKGROUND_IMAGE]);
-                // 成功加载，保存规范化后的设置
-                saveSettings();
-            } else if (!storageLoadFailed) {
-                // 确实没有设置数据（首次使用）
-                appSettings = mergeSettingsWithDefaults();
-                saveSettings();
-            } else {
-                // 请求失败，使用默认值但不写回服务器
-                appSettings = mergeSettingsWithDefaults();
-                console.warn('loadSettings: 加载设置失败，使用默认值但不写回');
-            }
-            // 确保 customDomain 同步到 localStorage
-            syncCustomDomainToLocalStorage(appSettings.customDomain);
+            initializeSettings(result);
             applyUiOpacity(appSettings.uiOpacity);
             applyBackgroundFromSettings();
             updateBackgroundControlsUI();
@@ -1491,7 +1432,8 @@ async function loadSettings() {
     });
 }
 
-function saveSettings() {
+function saveSettings({ removeLegacyImage = false } = {}) {
+    const userId = currentUser?.id;
     const settingsToSave = mergeSettingsWithDefaults(deepClone(appSettings));
     // 同步 customDomain 到 localStorage，以便 chrome-adapter.js 启动时能同步读取
     syncCustomDomainToLocalStorage(settingsToSave.customDomain);
@@ -1501,7 +1443,9 @@ function saveSettings() {
             return;
         }
         // 清理历史拆分字段，避免再次回退到旧逻辑
-        chrome.storage.local.remove([STORAGE_KEYS.BACKGROUND_IMAGE], () => {});
+        if (removeLegacyImage && userId === currentUser?.id) {
+            chrome.storage.local.remove([STORAGE_KEYS.BACKGROUND_IMAGE], () => {});
+        }
     });
 }
 
@@ -1525,6 +1469,10 @@ function syncCustomDomainToLocalStorage(domain) {
 // real user data with defaults.
 let _dataFromServer = false;
 
+function emergencyBackupKey() {
+    return currentUser ? `MyLocalNewTab_emergency_backup_${currentUser.id}` : null;
+}
+
 /**
  * 尝试从 localStorage 中恢复紧急备份数据。
  * beforeunload 事件中会将未保存的数据写入 localStorage 作为紧急备份，
@@ -1532,8 +1480,10 @@ let _dataFromServer = false;
  * @returns {object|null} 恢复的数据快照，或 null
  */
 function tryRestoreEmergencyBackup() {
+    const key = emergencyBackupKey();
+    if (!key) return null;
     try {
-        const backup = localStorage.getItem('MyLocalNewTab_emergency_backup');
+        const backup = localStorage.getItem(key);
         if (!backup) return null;
         const parsed = JSON.parse(backup);
         const snapshot = parsed && parsed[STORAGE_KEYS.DATA];
@@ -1550,8 +1500,9 @@ function tryRestoreEmergencyBackup() {
 /**
  * 清除紧急备份（数据成功保存到服务器后调用）。
  */
-function clearEmergencyBackup() {
+function clearEmergencyBackup(key = emergencyBackupKey()) {
     try {
+        if (key) localStorage.removeItem(key);
         localStorage.removeItem('MyLocalNewTab_emergency_backup');
     } catch (_) {}
 }
@@ -1691,10 +1642,11 @@ async function saveData(options = {}) {
 }
 
 async function persistAppData(data, { mode = appSettings.storageMode, notifyOnError = false } = {}) {
+    const backupKey = emergencyBackupKey();
     const dataWithBackground = attachBackgroundToData(data);
     await persistDataToArea(chrome.storage.local, dataWithBackground);
     // 数据成功保存到服务器后，清除紧急备份
-    clearEmergencyBackup();
+    clearEmergencyBackup(backupKey);
 }
 
 function persistDataToArea(area, data) {
@@ -1745,15 +1697,16 @@ async function fetchWithTimeout(url, options = {}, timeoutMs = NETWORK_FETCH_TIM
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {
-        const response = await fetch(url, { ...options, signal: controller.signal });
-        clearTimeout(timer);
-        return response;
+        const sameOrigin = new URL(url, location.href).origin === location.origin;
+        const credentials = options.credentials ?? (sameOrigin ? 'same-origin' : undefined);
+        return await fetch(url, { ...options, credentials, signal: controller.signal });
     } catch (error) {
-        clearTimeout(timer);
         if (error.name === 'AbortError') {
             throw new Error(`请求超时 (${timeoutMs}ms)`);
         }
         throw error;
+    } finally {
+        clearTimeout(timer);
     }
 }
 
@@ -1848,6 +1801,9 @@ function normalizeDataStructure() {
                 if (normalizeFolderChildTitles(bm.title, bm.children)) {
                     changed = true;
                 }
+            } else if (bm.url !== '#' && getSafeExternalHref(bm.url) === '#') {
+                bm.url = '#';
+                changed = true;
             }
             const normalizedIcon = normalizePersistedAssetUrl(bm.icon || '');
             if ((bm.icon || '') !== normalizedIcon) {
@@ -1891,6 +1847,18 @@ function resolveBookmarkIcon(bookmark) {
     return resolveIconDisplayUrl(bookmark.icon) || 'icons/default.svg';
 }
 
+const pendingIconRequests = new Map();
+const iconRetryAfter = new Map();
+
+function updateCachedBookmarkImages(changed) {
+    document.querySelectorAll('img[data-bookmark-id]').forEach(img => {
+        const path = changed.get(img.dataset.bookmarkId);
+        if (!path) return;
+        attachIconErrorHandler(img);
+        img.src = resolveIconDisplayUrl(path);
+    });
+}
+
 /**
  * 尝试将外部图标 URL 下载并持久化到本地数据库。
  * 三级回退策略：
@@ -1912,6 +1880,17 @@ async function cacheIconIfNeeded(src) {
         return null;
     }
 
+    if (pendingIconRequests.has(targetSrc)) return pendingIconRequests.get(targetSrc);
+    const request = downloadIcon(targetSrc);
+    pendingIconRequests.set(targetSrc, request);
+    try {
+        return await request;
+    } finally {
+        if (pendingIconRequests.get(targetSrc) === request) pendingIconRequests.delete(targetSrc);
+    }
+}
+
+async function downloadIcon(targetSrc) {
     // 1. 直接客户端 fetch
     const persisted = await _tryClientFetchAndPersist(targetSrc);
     if (persisted) return persisted;
@@ -1943,7 +1922,6 @@ async function _tryClientFetchAndPersist(fetchUrl, sourceUrl) {
             cache: 'force-cache',
             signal: controller.signal
         });
-        clearTimeout(timeoutId);
         if (!response.ok || response.type === 'opaque') return null;
         const blob = await response.blob();
         if (!blob || blob.size > MAX_CACHED_ICON_BYTES) return null;
@@ -2003,62 +1981,49 @@ async function _requestBackendAssetCleanup(activeAssetIds) {
     }
 }
 
-let isWarmingIconCache = false;
 /**
  * 预热书签图标缓存
  * 缓存每个书签的主图标，确保图标保存到数据库
  */
 async function warmIconCacheForBookmarks() {
-    if (isWarmingIconCache) return;
-    if (!appData || !Array.isArray(appData.categories)) return;
-    isWarmingIconCache = true;
-    
-    try {
-        // 收集需要缓存的外部图标 URL
-        const entries = []; // { bookmark, originalIcon }
-        appData.categories.forEach(cat => {
-            walkCategoryBookmarks(cat, (bm) => {
-                const icon = bm.icon;
-                if (icon && !icon.startsWith('data:') && !icon.startsWith('icons/') &&
-                    !isPersistedAssetReference(normalizePersistedAssetUrl(icon))) {
-                    entries.push({ bookmark: bm, originalIcon: icon });
-                }
-            });
+    const data = appData;
+    const grouped = new Map();
+    const now = Date.now();
+    data.categories.forEach(category => {
+        walkCategoryBookmarks(category, bookmark => {
+            const icon = bookmark.icon;
+            if (isIconCachedLocally(icon) || icon.startsWith('/') || icon.startsWith('icons/')) return;
+            if (iconRetryAfter.get(icon) > now) return;
+            if (!grouped.has(icon)) grouped.set(icon, []);
+            grouped.get(icon).push(bookmark);
         });
-        if (!entries.length) return;
-        
-        const BATCH_SIZE = 10;
-        let dataChanged = false;
-
-        for (let i = 0; i < entries.length; i += BATCH_SIZE) {
-            const batch = entries.slice(i, i + BATCH_SIZE);
-            const results = await Promise.all(batch.map(async (entry) => {
-                const localPath = await cacheIconIfNeeded(entry.originalIcon);
-                if (localPath) {
-                    entry.bookmark.icon = localPath;
-                    return true;
-                }
-                return false;
-            }));
-            if (results.some(Boolean)) {
-                dataChanged = true;
+    });
+    const entries = Array.from(grouped);
+    const changed = new Map();
+    const batchSize = 10;
+    for (let offset = 0; offset < entries.length && data === appData; offset += batchSize) {
+        const batch = entries.slice(offset, offset + batchSize);
+        await Promise.all(batch.map(async ([icon, bookmarks]) => {
+            const localPath = await cacheIconIfNeeded(icon);
+            if (data !== appData) return;
+            if (!localPath) {
+                iconRetryAfter.set(icon, Date.now() + 5 * 60 * 1000);
+                return;
             }
-        }
-
-        if (dataChanged) {
-            saveData({ immediate: true });
-            renderBookmarks();
-            refreshOpenFolderView();
-        }
-    } finally {
-        isWarmingIconCache = false;
+            iconRetryAfter.delete(icon);
+            bookmarks.forEach(bookmark => {
+                if (bookmark.icon !== icon) return;
+                bookmark.icon = localPath;
+                changed.set(bookmark.id, localPath);
+            });
+        }));
+    }
+    if (changed.size && data === appData) {
+        updateCachedBookmarkImages(changed);
+        await saveData();
     }
 }
 
-/**
- * 后台异步缓存 favicon 图标（不阻塞保存流程）。
- * 缓存完成后自动更新书签数据并刷新UI。
- */
 // ===== 图标缓存诊断 =====
 let uncachedIconReport = []; // { bookmarkId, title, url, icon, uncachedUrls[], status:'pending'|'ok'|'fail' }
 let isRetryingUncachedIcons = false;
@@ -2145,17 +2110,19 @@ function auditIconCacheStatus() {
     }
 
     // 更新 UI（如果设置面板打开中）
-    updateIconCacheStatusUI();
+    if (els.settingsModal && !els.settingsModal.classList.contains('hidden')) {
+        updateIconCacheStatusUI(totalBookmarks);
+    }
 }
 
 /**
  * 更新图标缓存诊断 UI 的显示状态。
  */
-function updateIconCacheStatusUI() {
+function updateIconCacheStatusUI(totalBookmarks) {
     if (!els.iconCacheStatusText) return;
 
-    let totalBookmarks = 0;
-    if (appData && Array.isArray(appData.categories)) {
+    if (totalBookmarks === undefined) {
+        totalBookmarks = 0;
         appData.categories.forEach(cat => {
             walkCategoryBookmarks(cat, (bm) => {
                 if (bm.type !== 'folder') totalBookmarks++;
@@ -2164,8 +2131,6 @@ function updateIconCacheStatusUI() {
     }
 
     const uncachedCount = uncachedIconReport.length;
-    const cachedCount = totalBookmarks - uncachedCount;
-
     if (uncachedCount === 0) {
         els.iconCacheStatusText.textContent = `✅ 全部 ${totalBookmarks} 个图标已缓存`;
         els.iconCacheStatusText.className = 'icon-cache-status-text all-cached';
@@ -2190,7 +2155,7 @@ function updateIconCacheStatusUI() {
  * 渲染未缓存图标列表 UI。
  */
 function renderUncachedIconList() {
-    if (!els.uncachedIconList) return;
+    if (!els.uncachedIconList || els.settingsModal?.classList.contains('hidden')) return;
 
     if (uncachedIconReport.length === 0) {
         els.uncachedIconList.classList.add('hidden');
@@ -2257,6 +2222,7 @@ function renderUncachedIconList() {
  * 重试单个书签的图标缓存。
  */
 async function retrySingleBookmarkIcon(reportIndex) {
+    const data = appData;
     const entry = uncachedIconReport[reportIndex];
     if (!entry || entry.status === 'ok') return;
 
@@ -2274,6 +2240,7 @@ async function retrySingleBookmarkIcon(reportIndex) {
     try {
         // 完整刷新：扫描候选 + 择优 + 缓存，失败则回退到原有逻辑
         const localPath = await refreshBookmarkIcon(bm);
+        if (data !== appData) return;
 
         if (localPath) {
             saveData({ immediate: true });
@@ -2295,7 +2262,6 @@ async function retrySingleBookmarkIcon(reportIndex) {
         entry.status = 'fail';
     }
 
-    renderUncachedIconList();
     updateIconCacheStatusUI();
     renderBookmarks();
     refreshOpenFolderView();
@@ -2307,13 +2273,15 @@ async function retrySingleBookmarkIcon(reportIndex) {
  */
 async function retryUncachedIcons() {
     if (isRetryingUncachedIcons) return;
+    const data = appData;
 
     // 先刷新审计
     auditIconCacheStatus();
     if (uncachedIconReport.length === 0) return;
 
     isRetryingUncachedIcons = true;
-    const total = uncachedIconReport.length;
+    const entries = uncachedIconReport;
+    const total = entries.length;
     let completed = 0;
 
     if (els.retryUncachedIconsBtn) {
@@ -2324,8 +2292,8 @@ async function retryUncachedIcons() {
     const BATCH_SIZE = 10;
     let anyChanged = false;
 
-    for (let i = 0; i < uncachedIconReport.length; i += BATCH_SIZE) {
-        const batch = uncachedIconReport.slice(i, i + BATCH_SIZE);
+    for (let i = 0; i < total; i += BATCH_SIZE) {
+        const batch = entries.slice(i, i + BATCH_SIZE);
         const tasks = batch.map(async (entry) => {
             if (entry.status === 'ok') return;
 
@@ -2361,6 +2329,10 @@ async function retryUncachedIcons() {
         });
 
         await Promise.all(tasks);
+        if (appData !== data) {
+            isRetryingUncachedIcons = false;
+            return;
+        }
         completed += batch.length;
 
         // 更新进度
@@ -2428,44 +2400,32 @@ async function refreshBookmarkIcon(bm) {
     return null;
 }
 
-/**
- * 同步等待 favicon 图标缓存入库，保存完成后更新书签数据。
- * 用于保存书签时阻塞等待，确保关闭模态框前图标已入库。
- */
 async function _syncCacheIcon(bookmarkId, originalIconUrl) {
+    const data = appData;
     try {
         const localPath = await cacheIconIfNeeded(originalIconUrl);
-        if (localPath) {
-            const loc = findBookmarkLocation(bookmarkId);
-            if (loc && loc.bookmark && loc.bookmark.icon !== localPath) {
-                loc.bookmark.icon = localPath;
-                saveData({ immediate: true });
-            }
-        }
+        if (!localPath || data !== appData) return;
+        const loc = findBookmarkLocation(bookmarkId);
+        if (!loc || loc.bookmark.icon !== originalIconUrl) return;
+        loc.bookmark.icon = localPath;
+        updateCachedBookmarkImages(new Map([[bookmarkId, localPath]]));
+        await saveData();
     } catch (error) {
-        console.warn('同步图标缓存失败（将在下次预热时重试）:', error);
+        console.warn('后台图标缓存失败（将在下次预热时重试）:', error);
     }
 }
 
-/**
- * 同步等待自定义图标持久化入库。
- * 用于保存书签时阻塞等待，确保关闭模态框前图标已入库。
- */
-async function _syncPersistCustomIcon(bookmarkId, dataUrl, title) {
+async function persistCustomIcon(dataUrl, title) {
     try {
+        const ext = _guessExtFromContentType(inferMimeFromDataUrl(dataUrl));
         const persistedUrl = await persistDataUrlAsset(dataUrl, {
-            fileName: 'custom-icon.png',
+            fileName: `custom-icon${ext}`,
             sourceUrl: `custom-icon:${title}`
         });
-        if (persistedUrl) {
-            const loc = findBookmarkLocation(bookmarkId);
-            if (loc && loc.bookmark && loc.bookmark.icon === dataUrl) {
-                loc.bookmark.icon = persistedUrl;
-                saveData({ immediate: true });
-            }
-        }
+        return persistedUrl || dataUrl;
     } catch (error) {
         console.warn('同步自定义图标持久化失败，已保留 data URL。', error);
+        return dataUrl;
     }
 }
 
@@ -2474,7 +2434,7 @@ async function _syncPersistCustomIcon(bookmarkId, dataUrl, title) {
 function renderApp(options = {}) {
     renderCategories(options);
     renderBookmarks(options);
-    refreshOpenFolderView();
+    refreshOpenFolderView(options);
 }
 
 function getCategoryDragPlaceholder() {
@@ -2714,7 +2674,6 @@ function renderCategories(options = {}) {
                 clearBookmarkSearch();
             }
             appData.activeCategory = cat.id;
-            saveData();
             if (openFolderCategoryId && openFolderCategoryId !== cat.id) {
                 closeFolderModal();
             }
@@ -2742,10 +2701,17 @@ function renderCategories(options = {}) {
 
 function renderBookmarks(options = {}) {
     const currentCat = getActiveCategory();
-    els.bookmarkGrid.innerHTML = '';
-    if (!currentCat) return;
+    if (!currentCat) {
+        els.bookmarkGrid.replaceChildren();
+        return;
+    }
     ensureGridDropzone(els.bookmarkGrid, { categoryId: currentCat.id, folderId: null });
-    renderBookmarkCollection(currentCat.bookmarks, els.bookmarkGrid, { categoryId: currentCat.id, folderId: null, skipAnimation: options.skipAnimation });
+    renderBookmarkCollection(currentCat.bookmarks, els.bookmarkGrid, {
+        categoryId: currentCat.id,
+        folderId: null,
+        skipAnimation: options.skipAnimation,
+        reorder: options.reorder === true
+    });
 }
 
 function renderBookmarkCollection(bookmarks, container, context = {}) {
@@ -2765,21 +2731,20 @@ function renderBookmarkCollection(bookmarks, container, context = {}) {
         const allExist = items.every(bm => cardMap.has(bm.id));
         if (allExist && existingCards.length === items.length) {
             // 执行重排序
-            items.forEach(bm => {
+            items.forEach((bm, index) => {
                 const card = cardMap.get(bm.id);
                 if (card) {
-                    container.appendChild(card); // 移动到末尾，实现排序
+                    if (container.children[index] !== card) {
+                        container.insertBefore(card, container.children[index]);
+                    }
+                    if (bm.id === openFolderId && bm.type === 'folder') {
+                        card.querySelector('.folder-icon-grid')?.replaceWith(createFolderIconGrid(bm));
+                    }
                     if (context.skipAnimation) {
                         card.classList.add('no-animation');
-                        // 强制重绘后移除类，以便下次动画生效？不，这里保持 no-animation 即可，下次交互会重置
                     }
                 }
             });
-            // 确保添加按钮在最后
-            const addCard = container.querySelector('.add-bookmark-card');
-            if (addCard) {
-                container.appendChild(addCard);
-            }
             return;
         }
     }
@@ -2798,7 +2763,7 @@ function renderBookmarkCollection(bookmarks, container, context = {}) {
             card.classList.add('no-animation');
         } else if (context.scope === 'folder') {
             // 仅在文件夹内保留波浪式动画
-            card.style.animationDelay = `${index * 0.04}s`;
+            card.style.animationDelay = `${Math.min(index, 12) * 0.03}s`;
         }
         container.appendChild(card);
     });
@@ -2807,7 +2772,7 @@ function renderBookmarkCollection(bookmarks, container, context = {}) {
     if (context.skipAnimation) {
         addCard.classList.add('no-animation');
     } else if (context.scope === 'folder') {
-        addCard.style.animationDelay = `${items.length * 0.04}s`;
+        addCard.style.animationDelay = `${Math.min(items.length, 12) * 0.03}s`;
     }
     container.appendChild(addCard);
 }
@@ -2842,7 +2807,7 @@ function createBookmarkCard(bm, context = {}) {
     card.dataset.id = bm.id;
     card.dataset.categoryId = context.categoryId || '';
     card.dataset.folderId = context.folderId || '';
-    card.href = isFolder ? '#' : bm.url;
+    card.href = isFolder ? '#' : getSafeExternalHref(bm.url);
     
     // 为 View Transitions API 设置唯一名称
     if (bm.id) {
@@ -2857,6 +2822,9 @@ function createBookmarkCard(bm, context = {}) {
     } else {
         const img = document.createElement('img');
         img.className = 'bookmark-icon';
+        img.loading = 'lazy';
+        img.decoding = 'async';
+        img.dataset.bookmarkId = bm.id;
         img.src = resolveBookmarkIcon(bm);
         attachIconErrorHandler(img);
         card.appendChild(img);
@@ -3112,6 +3080,9 @@ function createFolderIconGrid(folderBookmark) {
         const cell = document.createElement('div');
         cell.className = 'folder-icon-cell';
         const img = document.createElement('img');
+        img.loading = 'lazy';
+        img.decoding = 'async';
+        img.dataset.bookmarkId = child.id;
         img.src = resolveBookmarkIcon(child);
         attachIconErrorHandler(img);
         cell.appendChild(img);
@@ -3247,17 +3218,21 @@ function animateGridShift(container, beforeRects) {
         const dx = prev.left - now.left;
         const dy = prev.top - now.top;
         if (Math.abs(dx) < 1 && Math.abs(dy) < 1) return;
+        animated.push({ el, dx, dy });
+    });
+    if (!animated.length) return;
+    animated.forEach(({ el, dx, dy }) => {
         el.style.transition = 'none';
         el.style.transform = `translate(${dx}px, ${dy}px)`;
-        animated.push(el);
-        requestAnimationFrame(() => {
+    });
+    requestAnimationFrame(() => {
+        animated.forEach(({ el }) => {
             el.style.transition = 'transform 260ms cubic-bezier(0.25, 0.8, 0.25, 1)';
             el.style.transform = 'translate(0, 0)';
         });
     });
-    if (!animated.length) return;
     setTimeout(() => {
-        animated.forEach(el => {
+        animated.forEach(({ el }) => {
             if (!el || !el.isConnected) return;
             if (el.style.transition === 'transform 260ms cubic-bezier(0.25, 0.8, 0.25, 1)') {
                 el.style.transition = '';
@@ -3274,6 +3249,7 @@ function findClosestCardInGrid(container, x, y) {
     if (!cards.length) return null;
 
     let closest = null;
+    let closestRect = null;
     let minDistance = Infinity;
 
     for (const card of cards) {
@@ -3285,12 +3261,12 @@ function findClosestCardInGrid(container, x, y) {
         if (dist < minDistance) {
             minDistance = dist;
             closest = card;
+            closestRect = rect;
         }
     }
 
     if (closest) {
-        const rect = closest.getBoundingClientRect();
-        const dropBefore = computeDropSide(rect, x, closest.dataset.id || null);
+        const dropBefore = computeDropSide(closestRect, x, closest.dataset.id || null);
         return { card: closest, dropBefore };
     }
     return null;
@@ -3307,6 +3283,7 @@ function ensureGridDropzone(container, context = {}) {
         e.preventDefault();
         e.dataTransfer.dropEffect = 'move';
         if (dragState.mergeLockTargetId && performance.now() < dragState.mergeLockUntil) return;
+        if (dragState.mergeIntent || performance.now() - dragState.lastPlaceholderMoveTs < 80) return;
         
         if (dragState.placeholder && (e.target === dragState.placeholder || dragState.placeholder.contains(e.target))) return;
 
@@ -3666,7 +3643,6 @@ function createFolderFromPair(targetLoc, draggingLoc) {
     // 拖拽创建文件夹是重要操作，立即保存
     saveData({ immediate: true });
     renderApp({ skipAnimation: true });
-    refreshOpenFolderView({ skipAnimation: true });
     return folderBookmark;
 }
 
@@ -3698,7 +3674,6 @@ function moveBookmarkIntoFolder(bookmarkId, folderId) {
     // 移动书签到文件夹是重要操作，立即保存
     saveData({ immediate: true });
     renderApp({ skipAnimation: true });
-    refreshOpenFolderView({ skipAnimation: true });
     return true;
 }
 
@@ -4499,11 +4474,13 @@ function showBatchMoveMenuAt(x, y) {
         const catItem = document.createElement('div');
         catItem.className = 'context-menu-item category-item';
         const isCurrent = cat.id === batchSelectState.categoryId && !batchSelectState.folderId;
+        const categoryIcon = document.createElement('span');
+        categoryIcon.className = 'context-menu-icon';
+        categoryIcon.textContent = isCurrent ? '✓' : '📂';
+        catItem.append(categoryIcon, document.createTextNode(cat.name));
         if (isCurrent) {
             catItem.classList.add('current');
-            catItem.innerHTML = `<span class="context-menu-icon">✓</span>${cat.name}`;
         } else {
-            catItem.innerHTML = `<span class="context-menu-icon">📂</span>${cat.name}`;
             catItem.onclick = () => {
                 hideBatchMoveMenu();
                 batchMoveToTarget(cat.id, null);
@@ -4520,11 +4497,15 @@ function showBatchMoveMenuAt(x, y) {
             
             const folderItem = document.createElement('div');
             folderItem.className = 'context-menu-item folder-item';
+            const folderIcon = document.createElement('span');
+            folderIcon.className = 'context-menu-icon';
+            folderIcon.textContent = isFolderCurrent ? '✓' : '';
+            const indent = document.createElement('span');
+            indent.className = 'folder-indent';
+            folderItem.append(folderIcon, indent, document.createTextNode(`📁 ${folder.title}`));
             if (isFolderCurrent) {
                 folderItem.classList.add('current');
-                folderItem.innerHTML = `<span class="context-menu-icon">✓</span><span class="folder-indent"></span>📁 ${folder.title}`;
             } else {
-                folderItem.innerHTML = `<span class="context-menu-icon"></span><span class="folder-indent"></span>📁 ${folder.title}`;
                 folderItem.onclick = () => {
                     hideBatchMoveMenu();
                     batchMoveToTarget(cat.id, folder.id);
@@ -4633,7 +4614,6 @@ function batchCreateFolder() {
     saveData({ immediate: true });
     toggleBatchSelectMode(false);
     renderApp({ skipAnimation: true });
-    refreshOpenFolderView({ skipAnimation: true });
 }
 
 // 批量删除选中的书签
@@ -4666,7 +4646,6 @@ async function batchDeleteSelected() {
     saveData({ immediate: true });
     toggleBatchSelectMode(false);
     renderApp({ skipAnimation: true });
-    refreshOpenFolderView({ skipAnimation: true });
 }
 
 function hideBatchMoveMenu() {
@@ -4714,7 +4693,6 @@ function batchMoveToTarget(targetCategoryId, targetFolderId) {
     // 如果移动到了其他分类，切换到该分类
     if (targetCategoryId !== appData.activeCategory) {
         appData.activeCategory = targetCategoryId;
-        saveData({ immediate: true });
     }
     
     // 如果移动到了文件夹，打开该文件夹
@@ -4756,7 +4734,7 @@ function bindBookmarkSearchEvents() {
         }
         
         searchDebounceTimer = setTimeout(() => {
-            performBookmarkSearch(query);
+            if (currentUser && els.bookmarkSearchInput.value.trim() === query) performBookmarkSearch(query);
         }, 150);
     });
     
@@ -4862,27 +4840,29 @@ function renderSearchResults(results, query) {
 function createSearchResultCard(result, query, index) {
     const { bookmark: bm, category, parentFolder } = result;
     const isFolder = bm.type === 'folder';
+    const safeUrl = isFolder ? '#' : getSafeExternalHref(bm.url);
     
     const card = document.createElement(isFolder ? 'div' : 'a');
     card.className = 'bookmark-card search-result-card';
     if (!isFolder && bm.url) {
-        card.href = bm.url;
+        card.href = safeUrl;
         card.target = '_self';
     }
     card.style.animationDelay = `${Math.min(index * 0.03, 0.3)}s`;
     
     // 图标
-    const icon = document.createElement('img');
-    icon.className = 'bookmark-icon';
-    icon.src = resolveBookmarkIcon(bm);
-    icon.alt = '';
-    icon.loading = 'lazy';
-    attachIconErrorHandler(icon);
-    
     if (isFolder) {
         const grid = createFolderIconGrid(bm);
         card.appendChild(grid);
     } else {
+        const icon = document.createElement('img');
+        icon.className = 'bookmark-icon';
+        icon.alt = '';
+        icon.loading = 'lazy';
+        icon.decoding = 'async';
+        icon.dataset.bookmarkId = bm.id;
+        icon.src = resolveBookmarkIcon(bm);
+        attachIconErrorHandler(icon);
         card.appendChild(icon);
     }
     
@@ -4928,7 +4908,7 @@ function createSearchResultCard(result, query, index) {
             if (e.button === 1) {
                 // 中键点击，新标签打开
                 e.preventDefault();
-                window.open(bm.url, '_blank');
+                if (safeUrl !== '#') window.open(safeUrl, '_blank', 'noopener,noreferrer');
             }
         });
     }
@@ -4947,7 +4927,10 @@ function highlightText(text, query) {
     if (!query || !text) return escapeHtml(text);
     
     const regex = new RegExp(`(${escapeRegExp(query)})`, 'gi');
-    return escapeHtml(text).replace(regex, '<span class="search-highlight">$1</span>');
+    return String(text).split(regex).map((part, index) => {
+        const escaped = escapeHtml(part);
+        return index % 2 ? `<span class="search-highlight">${escaped}</span>` : escaped;
+    }).join('');
 }
 
 function escapeHtml(str) {
@@ -5082,7 +5065,6 @@ async function deleteBookmark(id) {
     // 删除是重要操作，立即保存
     saveData({ immediate: true });
     renderApp({ skipAnimation: true });
-    refreshOpenFolderView({ skipAnimation: true });
 }
 
 // --- 模态框与表单 ---
@@ -5515,7 +5497,6 @@ function persistFolderFromForm(title, categoryId, targetFolderId, options = {}) 
     // 文件夹创建/编辑是重要操作，立即保存
     saveData({ immediate: true });
     renderApp();
-    refreshOpenFolderView();
     closeModals({ keepFolderOpen });
 }
 
@@ -5647,7 +5628,10 @@ function ensureAutoIconContainersVisible() {
 
 function setAutoIconStatus(message) {
     if (!els.iconResultsGrid) return;
-    els.iconResultsGrid.innerHTML = `<div class="icon-result-placeholder">${message}</div>`;
+    const placeholder = document.createElement('div');
+    placeholder.className = 'icon-result-placeholder';
+    placeholder.textContent = message;
+    els.iconResultsGrid.replaceChildren(placeholder);
 }
 
 function renderAutoIconCandidates() {
@@ -5706,7 +5690,6 @@ function selectAutoIcon(identifier) {
     selectedAutoIcon = candidate;
     pendingAutoIconSelectionSrc = candidate.src;
     setIconPreviewSource(candidate.src, { enableAutoFallbacks: true });
-    cacheIconIfNeeded(candidate.src);
     renderAutoIconCandidates();
 }
 
@@ -5794,15 +5777,23 @@ async function loadAutoIconsForUrl(inputUrl, { desiredSrc = null, force = false 
 }
 
 function normalizeUrlInput(input) {
-    if (!input) return '';
+    if (typeof input !== 'string' || !input.trim()) return '';
+    const value = input.trim();
     try {
-        return new URL(input).href;
+        const hasScheme = /^[a-z][a-z0-9+.-]*:/i.test(value);
+        const parsed = new URL(hasScheme ? value : `https://${value}`);
+        return parsed.protocol === 'http:' || parsed.protocol === 'https:' ? parsed.href : '';
     } catch (error) {
-        try {
-            return new URL(`https://${input}`).href;
-        } catch (err) {
-            return '';
-        }
+        return '';
+    }
+}
+
+function getSafeExternalHref(url) {
+    try {
+        const parsed = new URL(url);
+        return parsed.protocol === 'http:' || parsed.protocol === 'https:' ? parsed.href : '#';
+    } catch {
+        return '#';
     }
 }
 
@@ -6117,11 +6108,31 @@ function _urlExt(url) {
 
 // ----- Probe image dimensions by loading it -----
 
+const iconProbeQueue = [];
+const maxIconProbes = 24;
+let activeIconProbes = 0;
+
+async function probeImageSizeLimited(url) {
+    if (activeIconProbes >= maxIconProbes) {
+        await new Promise(resolve => iconProbeQueue.push(resolve));
+    } else {
+        activeIconProbes++;
+    }
+    try {
+        return await _probeImageSize(url);
+    } finally {
+        const next = iconProbeQueue.shift();
+        if (next) next();
+        else activeIconProbes--;
+    }
+}
+
 function _probeImageSize(url) {
     return new Promise(resolve => {
         const img = new Image();
         const timer = setTimeout(() => {
             img.onload = img.onerror = null;
+            img.removeAttribute('src');
             resolve(null);
         }, NETWORK_FETCH_TIMEOUT);
         img.onload = () => {
@@ -6272,7 +6283,7 @@ async function fetchIconCandidates(urlObj) {
         dedupedList.map(async c => {
             // Skip data URIs and obviously non-image URLs
             if (c.src.startsWith('data:') || c.isSvg) return c;
-            const size = await _probeImageSize(c.src);
+            const size = await probeImageSizeLimited(c.src);
             if (size) {
                 c.probeWidth = size.width;
                 c.probeHeight = size.height;
@@ -6369,10 +6380,9 @@ function openSettingsModal() {
         radio.checked = radio.value === appSettings.storageMode;
     });
     updateStorageInfoVisibility(pendingStorageMode);
-    // 刷新图标缓存诊断状态
-    auditIconCacheStatus();
     if (els.settingsModal) {
         animateModalVisibility(els.settingsModal, { open: true });
+        auditIconCacheStatus();
     }
 }
 
@@ -6433,26 +6443,32 @@ async function loadBackupList() {
             list.innerHTML = '<p class="backup-empty">暂无备份记录。系统会在每次修改数据时自动创建备份。</p>';
             return;
         }
-        list.innerHTML = backups.map(b => `
-            <div class="backup-item" data-backup-id="${b.id}">
-                <span class="backup-item-time">
-                    ${formatBackupTime(b.created_at)}
-                    <span class="backup-item-ago">${formatTimeAgo(b.created_at)}</span>
-                </span>
-                <button type="button" class="btn-restore" data-backup-id="${b.id}">恢复</button>
-            </div>
-        `).join('');
-
-        // Bind restore buttons
-        list.querySelectorAll('.btn-restore').forEach(btn => {
-            btn.addEventListener('click', async (e) => {
-                const backupId = parseInt(e.target.dataset.backupId, 10);
-                await restoreFromBackup(backupId);
-            });
-        });
+        list.replaceChildren(...backups.map(backup => {
+            const item = document.createElement('div');
+            item.className = 'backup-item';
+            item.dataset.backupId = backup.id;
+            const time = document.createElement('span');
+            time.className = 'backup-item-time';
+            time.textContent = formatBackupTime(backup.created_at) + ' ';
+            const ago = document.createElement('span');
+            ago.className = 'backup-item-ago';
+            ago.textContent = formatTimeAgo(backup.created_at);
+            time.appendChild(ago);
+            const button = document.createElement('button');
+            button.type = 'button';
+            button.className = 'btn-restore';
+            button.dataset.backupId = backup.id;
+            button.textContent = '恢复';
+            button.addEventListener('click', () => restoreFromBackup(Number(backup.id)));
+            item.append(time, button);
+            return item;
+        }));
     } catch (err) {
         console.error('加载备份列表失败:', err);
-        list.innerHTML = '<p class="backup-empty">加载备份列表失败：' + (err.message || '未知错误') + '</p>';
+        const error = document.createElement('p');
+        error.className = 'backup-empty';
+        error.textContent = '加载备份列表失败：' + (err.message || '未知错误');
+        list.replaceChildren(error);
     }
 }
 
@@ -6521,6 +6537,39 @@ async function exportDataAsFile() {
     }
 }
 
+async function persistImportedIcons(imported) {
+    const data = appData;
+    const incomingIds = new Set();
+    imported.categories.forEach(category => {
+        walkCategoryBookmarks(category, bookmark => {
+            if (bookmark.icon?.startsWith('data:image/')) incomingIds.add(bookmark.id);
+        });
+    });
+    if (!incomingIds.size) return;
+    const bookmarks = [];
+    data.categories.forEach(category => {
+        walkCategoryBookmarks(category, bookmark => {
+            if (incomingIds.has(bookmark.id)) bookmarks.push(bookmark);
+        });
+    });
+    const changed = new Map();
+    const batchSize = 6;
+    for (let offset = 0; offset < bookmarks.length && appData === data; offset += batchSize) {
+        const batch = bookmarks.slice(offset, offset + batchSize);
+        await Promise.all(batch.map(async bookmark => {
+            const original = bookmark.icon;
+            const path = await persistCustomIcon(original, bookmark.title);
+            if (original === path || original !== bookmark.icon || appData !== data) return;
+            bookmark.icon = path;
+            changed.set(bookmark.id, path);
+        }));
+    }
+    if (changed.size && data === appData) {
+        updateCachedBookmarkImages(changed);
+        await saveData();
+    }
+}
+
 async function handleImportDataFile(file, source = IMPORT_SOURCES.EDGE_TAB, mode = IMPORT_MODES.MERGE) {
     // MyLocalNewTab source: auto-detect ZIP vs legacy JSON
     if (source === IMPORT_SOURCES.EDGE_TAB) {
@@ -6531,11 +6580,10 @@ async function handleImportDataFile(file, source = IMPORT_SOURCES.EDGE_TAB, mode
             // New ZIP format: upload to backend /api/import
             try {
                 showToast('正在导入…');
-                const arrayBuffer = await file.arrayBuffer();
                 const response = await fetchWithTimeout(resolveApiUrl('/api/import'), {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/zip' },
-                    body: arrayBuffer
+                    body: file
                 }, 120000);
                 if (!response.ok) {
                     const errData = await response.json().catch(() => ({}));
@@ -6627,14 +6675,18 @@ async function handleImportDataFile(file, source = IMPORT_SOURCES.EDGE_TAB, mode
             maybeSyncBackgroundFromData(appData, { saveSettingsFlag: true });
             maybeSyncUiOpacityFromData(appData, { saveSettingsFlag: true });
             attachBackgroundToData(appData);
-            saveData({ immediate: true });
+            await saveData({ immediate: true });
             renderApp();
             alert('导入成功');
             closeSettingsModal();
 
             // 导入后自动预热图标缓存
             showToast('正在缓存图标…');
-            await warmIconCacheForBookmarks();
+            const browserImport = source === IMPORT_SOURCES.EDGE_BOOKMARK || source === IMPORT_SOURCES.SAFARI_BOOKMARK;
+            await Promise.all([
+                warmIconCacheForBookmarks(),
+                browserImport && persistImportedIcons(normalized)
+            ]);
             showToast('图标缓存完成');
         } catch (err) {
             console.error('导入数据失败', err);
@@ -7297,12 +7349,15 @@ function escapeForSvg(text) {
 
 function dataUrlToBlob(dataUrl) {
     if (!dataUrl || typeof dataUrl !== 'string') return null;
-    const parts = dataUrl.split(',');
-    if (parts.length < 2) return null;
-    const meta = parts[0];
-    const mimeMatch = meta.match(/data:([^;]+);base64/);
-    const mime = mimeMatch ? mimeMatch[1] : 'application/octet-stream';
-    const binary = atob(parts[1]);
+    const separator = dataUrl.indexOf(',');
+    if (separator < 0) return null;
+    const meta = dataUrl.slice(0, separator);
+    const content = dataUrl.slice(separator + 1);
+    const mime = inferMimeFromDataUrl(dataUrl) || 'application/octet-stream';
+    if (!/;base64$/i.test(meta)) {
+        return new Blob([decodeURIComponent(content)], { type: mime });
+    }
+    const binary = atob(content);
     const bytes = new Uint8Array(binary.length);
     for (let i = 0; i < binary.length; i++) {
         bytes[i] = binary.charCodeAt(i);
@@ -7344,7 +7399,7 @@ function inferMimeFromExtension(ext = '') {
 }
 
 function inferMimeFromDataUrl(dataUrl = '') {
-    const match = dataUrl.match(/^data:([^;]+);/);
+    const match = dataUrl.match(/^data:([^;,]+)/i);
     return match ? match[1] : '';
 }
 
@@ -7376,6 +7431,10 @@ async function applyBackgroundFromSettings() {
         const finish = (ok) => {
             if (done) return;
             done = true;
+            if (appSettings.background.image !== rawImageUrl) {
+                resolve();
+                return;
+            }
             if (ok) {
                 if (root) root.style.setProperty('--custom-bg-image', `url(${imageUrl})`);
                 if (document.body) document.body.classList.add('custom-bg-enabled');
@@ -7386,7 +7445,6 @@ async function applyBackgroundFromSettings() {
         };
         img.onload = () => finish(true);
         img.onerror = () => finish(false);
-        setTimeout(() => finish(true), 1500);
         img.src = imageUrl;
     });
 }
@@ -7422,7 +7480,7 @@ function maybeSyncBackgroundFromData(data, { saveSettingsFlag = false } = {}) {
 
 function maybeSyncUiOpacityFromData(data, { saveSettingsFlag = false } = {}) {
     const value = extractUiOpacityFromData(data);
-    if (value === null) return false;
+    if (value === null || value === appSettings.uiOpacity) return false;
     appSettings.uiOpacity = normalizeUiOpacity(value);
     applyUiOpacity(appSettings.uiOpacity);
     if (saveSettingsFlag) {
@@ -7549,18 +7607,19 @@ function handleUiOpacityInput(event, { persist = false } = {}) {
     }
 }
 
-function handleBackgroundOpacityInput(event) {
+function handleBackgroundOpacityInput(event, { persist = false } = {}) {
     const slider = event?.target || els.backgroundOpacity;
     if (!slider) return;
     const raw = parseInt(slider.value, 10);
     const opacity = clamp01(raw / 100, appSettings.background?.opacity);
-    appSettings.background = normalizeBackgroundSettings({
-        ...appSettings.background,
-        opacity
-    });
-    saveSettings();
-    applyBackgroundFromSettings({ allowBlocking: true });
-    updateBackgroundControlsUI();
+    appSettings.background.opacity = opacity;
+    document.documentElement.style.setProperty('--custom-bg-opacity', opacity);
+    els.backgroundPreview?.style.setProperty('--bg-preview-opacity', opacity);
+    if (els.backgroundOpacityValue) els.backgroundOpacityValue.textContent = `${Math.round(opacity * 100)}%`;
+    if (persist) {
+        saveSettings();
+        persistBackgroundChange();
+    }
 }
 
 async function handleBackgroundImageChange(event) {
@@ -7617,7 +7676,6 @@ function saveSettingsWithValidation() {
                 console.error('保存设置失败:', chrome.runtime.lastError);
                 resolve(false);
             } else {
-                chrome.storage.local.remove([STORAGE_KEYS.BACKGROUND_IMAGE], () => {});
                 resolve(true);
             }
         });
@@ -7696,10 +7754,7 @@ function bindBackgroundControls() {
     }
     if (els.backgroundOpacity) {
         els.backgroundOpacity.addEventListener('input', handleBackgroundOpacityInput);
-        els.backgroundOpacity.addEventListener('change', (e) => {
-            handleBackgroundOpacityInput(e);
-            persistBackgroundChange();
-        });
+        els.backgroundOpacity.addEventListener('change', (e) => handleBackgroundOpacityInput(e, { persist: true }));
     }
     if (els.clearBackgroundBtn) {
         els.clearBackgroundBtn.addEventListener('click', () => {
@@ -8141,6 +8196,7 @@ function setupEventListeners() {
         }
 
         try {
+            const data = appData;
             const iconTypeEl = document.querySelector('input[name="iconType"]:checked');
             const iconType = iconTypeEl ? iconTypeEl.value : 'favicon';
             
@@ -8169,14 +8225,16 @@ function setupEventListeners() {
                 }
             }
 
-            // 对已持久化的本地资产做路径规范化
-            const resolvedIconUrl = resolveIconDisplayUrl(iconUrl) || iconUrl;
+            if (iconType === 'custom' && iconUrl.startsWith('data:')) {
+                iconUrl = await persistCustomIcon(iconUrl, title);
+            }
+            if (data !== appData) return;
 
             const bookmarkData = {
                 id: modalState.editingId || generateId('bm'),
                 title,
                 url: normalizedUrl,
-                icon: resolvedIconUrl,
+                icon: normalizePersistedAssetUrl(iconUrl),
                 iconType
             };
 
@@ -8200,19 +8258,13 @@ function setupEventListeners() {
 
             insertBookmarkToList(targetList, insertIndex, bookmarkData);
             // 书签创建/编辑是重要操作，立即保存
-            saveData({ immediate: true });
-
-            // ---- 同步等待图标缓存入库 ----
-            const bmId = bookmarkData.id;
-            if (iconType === 'favicon') {
-                await _syncCacheIcon(bmId, iconUrl);
-            } else if (iconType === 'custom' && iconUrl && iconUrl.startsWith('data:')) {
-                await _syncPersistCustomIcon(bmId, iconUrl, title);
-            }
-
+            await saveData({ immediate: true });
+            if (data !== appData) return;
             renderApp();
-            refreshOpenFolderView();
             closeModals({ keepFolderOpen });
+            if (iconType === 'favicon') {
+                void _syncCacheIcon(bookmarkData.id, bookmarkData.icon);
+            }
         } finally {
             // 解锁
             isFormSubmitting = false;
@@ -8259,6 +8311,8 @@ function setupEventListeners() {
     }
     // 页面卸载前确保数据已保存
     window.addEventListener('beforeunload', () => {
+        const backupKey = emergencyBackupKey();
+        if (!backupKey) return;
         // 同步刷新待保存的数据（使用 sendBeacon + localStorage 双保险）
         if (saveDataDebounceTimer) {
             clearTimeout(saveDataDebounceTimer);
@@ -8278,7 +8332,7 @@ function setupEventListeners() {
             try {
                 // 2. 同时写入 localStorage 作为紧急备份（双保险）
                 const jsonStr = JSON.stringify({ [STORAGE_KEYS.DATA]: dataToSave });
-                localStorage.setItem('MyLocalNewTab_emergency_backup', jsonStr);
+                localStorage.setItem(backupKey, jsonStr);
             } catch (e) {
                 // 忽略错误
             }
@@ -8287,6 +8341,7 @@ function setupEventListeners() {
     
     // 页面可见性变化时的处理
     document.addEventListener('visibilitychange', () => {
+        if (!currentUser) return;
         if (document.visibilityState === 'hidden') {
             // 页面变为隐藏时，使用 sendBeacon 确保数据发送（不依赖异步 Promise）
             if (saveDataDebounceTimer) {

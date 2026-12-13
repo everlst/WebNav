@@ -399,16 +399,11 @@
 
         const ADMIN_TOKEN = new URLSearchParams(location.search).get('token') || '';
 
-        function appendToken(url) {
-            if (!ADMIN_TOKEN || !url.startsWith('/api/admin/')) return url;
-            const sep = url.includes('?') ? '&' : '?';
-            return url + sep + 'token=' + encodeURIComponent(ADMIN_TOKEN);
-        }
-
         const API = {
             async fetch(url, options = {}) {
-                const resp = await fetch(appendToken(url), { credentials: 'same-origin', ...options });
-                return resp;
+                const headers = new Headers(options.headers);
+                if (ADMIN_TOKEN && url.startsWith('/api/admin/')) headers.set('X-Admin-Token', ADMIN_TOKEN);
+                return fetch(url, { credentials: 'same-origin', ...options, headers });
             },
             async getJSON(url) {
                 const resp = await this.fetch(url);
@@ -471,6 +466,14 @@
             setupEvents();
         }
 
+        function appendElement(parent, tag, className = '', text = '') {
+            const element = document.createElement(tag);
+            if (className) element.className = className;
+            element.textContent = text;
+            parent.appendChild(element);
+            return element;
+        }
+
         // ---- Users ----
         async function loadUsers() {
             const data = await API.getJSON('/api/admin/users');
@@ -478,44 +481,44 @@
             const users = data.users || [];
             document.getElementById('userCount').textContent = `共 ${users.length} 个用户`;
             const tbody = document.getElementById('usersTableBody');
+            tbody.replaceChildren();
             if (users.length === 0) {
-                tbody.innerHTML = '<tr><td colspan="4" class="empty-state">暂无用户</td></tr>';
+                appendElement(tbody.insertRow(), 'td', 'empty-state', '暂无用户').colSpan = 4;
                 return;
             }
-            tbody.innerHTML = users.map(u => {
+            users.forEach(u => {
                 const isSelf = u.id === currentAdmin.id;
                 const isAdmin = u.role === 'admin';
-                const nameChanged = u.username !== u.original_username;
-                const created = new Date(u.created_at * 1000).toLocaleDateString('zh-CN');
-                let actions = '';
+                const row = tbody.insertRow();
+                const name = appendElement(row.insertCell(), 'div', 'username-info');
+                appendElement(name, 'span', '', u.username);
+                if (u.username !== u.original_username) {
+                    appendElement(name, 'span', 'original-username', `原始: ${u.original_username}`);
+                }
+                appendElement(row.insertCell(), 'span', isAdmin ? 'role-badge admin' : 'role-badge user', isAdmin ? '管理员' : '用户');
+                row.insertCell().textContent = new Date(u.created_at * 1000).toLocaleDateString('zh-CN');
+                const actions = appendElement(row.insertCell(), 'div', 'action-group');
+                const addAction = (action, label, variant = 'btn-outline') => {
+                    const button = appendElement(actions, 'button', `btn ${variant} btn-sm`, label);
+                    button.addEventListener('click', () => adminAction(action, u.id, u.username));
+                };
                 if (!isSelf) {
                     if (isAdmin) {
-                        actions += `<button class="btn btn-outline btn-sm" onclick="adminAction('demote','${u.id}','${esc(u.username)}')">降级为用户</button>`;
+                        addAction('demote', '降级为用户');
                     } else {
-                        actions += `<button class="btn btn-outline btn-sm" onclick="adminAction('promote','${u.id}','${esc(u.username)}')">升级为管理员</button>`;
-                        actions += `<button class="btn btn-danger btn-sm" onclick="adminAction('delete','${u.id}','${esc(u.username)}')">删除</button>`;
+                        addAction('promote', '升级为管理员');
+                        addAction('delete', '删除', 'btn-danger');
                     }
-                    actions += `<button class="btn btn-outline btn-sm" onclick="adminAction('resetpw','${u.id}','${esc(u.username)}')">重置密码</button>`;
+                    addAction('resetpw', '重置密码');
                 } else {
-                    actions = '<span style="color:var(--text-secondary);font-size:12px;">(当前用户)</span>';
+                    const label = appendElement(actions, 'span', '', '(当前用户)');
+                    label.style.cssText = 'color:var(--text-secondary);font-size:12px;';
                 }
-                return `<tr>
-                    <td><div class="username-info"><span>${esc(u.username)}</span>${nameChanged ? `<span class="original-username">原始: ${esc(u.original_username)}</span>` : ''}</div></td>
-                    <td><span class="role-badge ${u.role}">${u.role === 'admin' ? '管理员' : '用户'}</span></td>
-                    <td>${created}</td>
-                    <td><div class="action-group">${actions}</div></td>
-                </tr>`;
-            }).join('');
-        }
-
-        function esc(s) {
-            const el = document.createElement('span');
-            el.textContent = s;
-            return el.innerHTML;
+            });
         }
 
         // ---- Admin Actions ----
-        window.adminAction = async function(action, userId, username) {
+        async function adminAction(action, userId, username) {
             if (action === 'delete') {
                 if (!confirm(`确定删除用户 "${username}"？其书签数据将被清除且无法恢复。`)) return;
                 const resp = await API.delete(`/api/admin/users/${userId}`);
@@ -540,14 +543,14 @@
             } else if (action === 'resetpw') {
                 showResetPasswordDialog(userId, username);
             }
-        };
+        }
 
         function showResetPasswordDialog(userId, username) {
             const overlay = document.createElement('div');
             overlay.className = 'dialog-overlay';
             overlay.innerHTML = `
                 <div class="dialog-card">
-                    <h3>重置密码 — ${esc(username)}</h3>
+                    <h3></h3>
                     <div class="form-field">
                         <label>新密码</label>
                         <input type="password" id="resetPwInput" placeholder="输入新密码">
@@ -558,6 +561,7 @@
                     </div>
                 </div>
             `;
+            overlay.querySelector('h3').textContent = `重置密码 — ${username}`;
             document.body.appendChild(overlay);
             const input = document.getElementById('resetPwInput');
             input.focus();
@@ -601,10 +605,11 @@
             const logs = data.logs || [];
             logsTotal = data.total || 0;
             const container = document.getElementById('logsContainer');
+            container.replaceChildren();
             if (logs.length === 0) {
-                container.innerHTML = '<div class="empty-state">暂无日志记录</div>';
+                appendElement(container, 'div', 'empty-state', '暂无日志记录');
             } else {
-                container.innerHTML = logs.map(log => {
+                logs.forEach(log => {
                     const time = new Date(log.created_at * 1000).toLocaleString('zh-CN');
                     const actionLabels = {
                         'init_admin': '初始化管理员',
@@ -616,7 +621,7 @@
                         'regenerate_token': '重新生成令牌',
                     };
                     const actionLabel = actionLabels[log.action] || log.action;
-                    const target = log.target_username ? `→ ${esc(log.target_username)}` : '';
+                    const target = log.target_username ? `→ ${log.target_username}` : '';
                     let detail = '';
                     try {
                         const d = JSON.parse(log.detail || '{}');
@@ -624,12 +629,11 @@
                         else if (log.action === 'cleanup_logs') detail = `删除 ${d.deleted} 条`;
                         else if (d.role) detail = `角色: ${d.role}`;
                     } catch(_) { detail = log.detail || ''; }
-                    return `<div class="log-entry">
-                        <span class="log-time">${time}</span>
-                        <span class="log-action">${actionLabel}</span>
-                        <span class="log-detail">${esc(log.admin_username)} ${target} ${detail} ${log.ip ? `[${log.ip}]` : ''}</span>
-                    </div>`;
-                }).join('');
+                    const entry = appendElement(container, 'div', 'log-entry');
+                    appendElement(entry, 'span', 'log-time', time);
+                    appendElement(entry, 'span', 'log-action', actionLabel);
+                    appendElement(entry, 'span', 'log-detail', `${log.admin_username} ${target} ${detail} ${log.ip ? `[${log.ip}]` : ''}`);
+                });
             }
 
             // Pagination
@@ -715,7 +719,8 @@
                         令牌已重新生成。请立即保存新令牌，此窗口关闭后将无法再次查看。
                     </p>
                     <div style="background:rgba(0,0,0,0.15);border-radius:8px;padding:12px 14px;margin-bottom:12px;word-break:break-all;">
-                        <code id="newTokenValue" style="font-family:'SF Mono','Fira Code','Consolas',monospace;font-size:13px;color:var(--primary);user-select:all;">${esc(newToken)}</code>
+                        <code id="newTokenValue" style="font-family:'SF Mono','Fira Code','Consolas',monospace;font-size:13px;color:var(--primary);user-select:all;"></code>
+                        <div id="newAdminUrl" style="font-size:12px;color:var(--text-secondary);user-select:all;"></div>
                     </div>
                     <div style="display:flex;gap:8px;margin-bottom:16px;">
                         <button class="btn btn-primary btn-sm" id="copyNewTokenBtn">复制令牌</button>
@@ -727,6 +732,8 @@
                     </div>
                 </div>
             `;
+            overlay.querySelector('#newTokenValue').textContent = newToken;
+            overlay.querySelector('#newAdminUrl').textContent = newAdminUrl;
             document.body.appendChild(overlay);
 
             document.getElementById('copyNewTokenBtn').onclick = () => {
@@ -752,7 +759,7 @@
                 });
             };
             document.getElementById('newTokenDone').onclick = () => {
-                location.href = newAdminUrl;
+                location.href = '/admin';
             };
         }
 

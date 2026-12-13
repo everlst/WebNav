@@ -525,7 +525,6 @@ main {
     box-shadow: var(--shadow);
     cursor: pointer;
     transition: transform 0.25s cubic-bezier(0.2, 0, 0.2, 1), box-shadow 0.25s ease;
-    will-change: transform, box-shadow;
     height: 95px;
     position: relative;
     text-decoration: none;
@@ -533,6 +532,10 @@ main {
     touch-action: manipulation;
     /* 初始状态由 animation 控制 */
     animation: fadeInUp 0.5s ease-out backwards;
+}
+
+.bookmark-card:hover, .bookmark-card.dragging {
+    will-change: transform;
 }
 
 .bookmark-card.drag-ready {

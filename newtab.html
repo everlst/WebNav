@@ -9,7 +9,7 @@
     <meta name="apple-mobile-web-app-capable" content="yes">
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
     <title>新标签页</title>
-    <link rel="stylesheet" href="css/style.css">
+    <link rel="stylesheet" href="css/style.css?v=20261213-2">
 </head>
 <body>
     <div class="container">
@@ -431,6 +431,10 @@
                         <input type="text" id="profileUsername" required placeholder="新用户名">
                     </div>
                     <div class="form-group">
+                        <label for="profileCurrentPassword">当前密码</label>
+                        <input type="password" id="profileCurrentPassword" autocomplete="current-password" placeholder="修改密码时必填">
+                    </div>
+                    <div class="form-group">
                         <label for="profilePassword">新密码 (留空则不修改)</label>
                         <input type="password" id="profilePassword" placeholder="输入新密码" autocomplete="new-password">
                     </div>
@@ -457,7 +461,7 @@
         </div>
     </div>
 
-    <script src="js/chrome-adapter.js"></script>
-    <script src="js/script.js"></script>
+    <script src="js/chrome-adapter.js?v=20261213-2"></script>
+    <script src="js/script.js?v=20261213-2"></script>
 </body>
 </html>
